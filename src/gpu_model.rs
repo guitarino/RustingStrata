@@ -1156,7 +1156,7 @@ impl<'a> GpuModel<'a> {
         ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
             margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
 
-        let cache = if c.is_moe() {
+        let mut cache = if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
             let budget = match std::env::var("STRATA_EXPERT_MB")
@@ -1200,14 +1200,19 @@ impl<'a> GpuModel<'a> {
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
         let mtp = mtp_head;
-        let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        // STRATA_ADAPT_SWAPS=all: no cap, every newcomer that clears the margin moves (as at prefill), like
-        // STRATA_KV_HOST=all.
+        // Adapt every four tokens by default; a stale placement halves that (see `ExpertCache::set_policy`).
+        let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        // STRATA_ADAPT_SWAPS=all: no cap, every newcomer that beats a resident moves (as at prefill), like
+        // STRATA_KV_HOST=all. The cap halves with the adapt interval, so 128 per adapt at four tokens is
+        // 32 swaps per token however often we adapt.
         let adapt_swaps = match std::env::var("STRATA_ADAPT_SWAPS").ok().as_deref() {
             Some("all") => usize::MAX,
-            Some(v) => v.parse().unwrap_or(64),
-            None => 64,
+            Some(v) => v.parse().unwrap_or(128),
+            None => 128,
         };
+        if let Some(c) = cache.as_mut() {
+            c.set_policy(adapt_every, adapt_swaps);
+        }
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
@@ -3699,15 +3704,6 @@ impl<'a> GpuModel<'a> {
         self.cache.as_ref().is_some_and(|c| c.fully_resident()) && self.gpu.moe_mailbox_optional()
     }
 
-    /// Serve policy: the reply's hot set is learned in a few steps, so swap less often and in smaller batches than a
-    /// benchmark run, where 64 swaps every 8 tokens spend more on uploads and page-cache churn than the extra hits
-    /// return. `serve` turns it on; a split model's other parts follow through `next`.
-    pub fn set_serve_policy(&mut self) {
-        if std::env::var_os("STRATA_ADAPT_EVERY").is_none() { self.adapt_every = 16; }
-        if std::env::var_os("STRATA_ADAPT_SWAPS").is_none() { self.adapt_swaps = 16; }
-        if let Some(n) = self.next.as_mut() { n.set_serve_policy(); }
-    }
-
     /// The worker sequence number to publish in `step_buf`: 0 on the fast path, where the GPU asks the worker nothing.
     fn begin_seq(&mut self) -> u32 {
         let fast = self.expert_fast_path();
@@ -3826,8 +3822,7 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// Expert statistics after a forward of `nt` tokens, and the placement update every `adapt_every` tokens of
-    /// `count`.
+    /// Expert statistics after a forward of `nt` tokens, and the placement update every `every` tokens of `count`.
     fn after_experts(&mut self, nt: usize, count: usize) -> anyhow::Result<()> {
         self.tokens += nt;
         let fast = self.expert_fast_path();
@@ -3843,13 +3838,15 @@ impl<'a> GpuModel<'a> {
                 let (hits, misses) = tally(&r);
                 self.hits += hits;
                 self.misses += misses;
+                cache.note_window(hits, r.len());
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
                 cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>(), count - nt);
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
-            if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+            let every = cache.every();
+            if !fast && every > 0 && (count - nt) / every < count / every {
+                cache.adapt(self.m, &*self.gpu, cache.swaps())?;
             }
         }
         Ok(())

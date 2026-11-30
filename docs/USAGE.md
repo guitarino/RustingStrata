@@ -429,7 +429,12 @@ An expert's place in the pool comes from three memories of the tokens that route
 20, 450 and 5000 tokens and weighted 0.40, 0.45 and 0.15. Each memory is divided by what an expert routed every token
 would reach in it, so a score is a routings-per-token estimate: an expert routed every token scores 1.0, one routed
 half the tokens 0.5, and the 5000-token tier never outweighs the recent ones no matter how long the run is.
-`serve` learns the placement from the reply (16 swaps every 16 tokens after the prompt, what `STRATA_ADAPT_EVERY` and
-`STRATA_ADAPT_SWAPS` set for other commands); `STRATA_ADAPT_SWAPS=all` puts no cap on a swap round, every expert that
-beats a resident, the way `STRATA_KV_HOST=all` covers every block. The prompt's own heat is not forgotten by fiat, it
-fades with the tiers.
+The placement is checked against a control: the experts that fit in VRAM, picked at random, would hit
+`resident / total` of the routings. When the measured hit rate drops below chance, the medium memory is holding the
+wrong experts, so the weights lean on the short one (0.40 to 0.60, the 450-token tier giving up 0.45 to 0.25, the
+5000-token one left alone) and both the adapt interval and the swap cap halve together, so the uploads per token stay
+the same while the rounds get smaller and more timely. Beating chance again walks both back. Every reply prints its
+hit rate next to that control, and how many distinct experts it used. `STRATA_ADAPT_EVERY` (default 4) is the interval
+at rest, `STRATA_ADAPT_SWAPS` (default 128) the cap per round; `STRATA_ADAPT_SWAPS=all` puts no cap on a swap round,
+every expert that beats a resident, the way `STRATA_KV_HOST=all` covers every block. The prompt's own heat is not
+forgotten by fiat, it fades with the tiers.

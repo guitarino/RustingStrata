@@ -355,6 +355,8 @@ impl Runner<'_> {
             hits: sum(&|p| p.hits),
             misses: sum(&|p| p.misses),
             swaps: sum(&|p| p.cache.as_ref().map_or(0, |c| c.swaps)),
+            cap_hits: sum(&|p| p.cache.as_ref().map_or(0, |c| c.cap_hits)),
+            used: sum(&|p| p.cache.as_ref().map_or(0, |c| c.experts_used())),
             resident: sum(&|p| p.cache.as_ref().map_or(0, |c| c.resident_count())),
             total: sum(&|p| p.cache.as_ref().map_or(0, |c| c.total_experts())),
             bytes_per_token: sum(&|p| p.expert_bytes_per_token()),
@@ -386,7 +388,12 @@ impl Runner<'_> {
                 };
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", g.drafts.1, g.drafts.0, 100.0 * g.drafts.1 as f64 / g.drafts.0 as f64);
             }
-            say!("expert hit rate {:.1}% ({} misses), cache swaps {}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps);
+            say!("expert hit rate {:.1}% ({} misses), cache swaps {}{}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps,
+                // How often the placement is being updated, and how far the last measurement was below chance.
+                if let Some(e) = g.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.every()).filter(|&e| e > 0).min() {
+                    let stale = g.parts().filter_map(|p| p.cache.as_ref()).fold(0.0f64, |a, c| a.max(c.staleness()));
+                    format!(", adapts every {} tokens{}", e, if stale > 0.0 { format!(", {:.0}% stale", 100.0 * stale) } else { String::new() })
+                } else { String::new() });
             // Issue #34 R1: printed on every run, so a fully resident run reads as a measured 0 in the log instead of
             // an absent line. `tokens` counts the token forwards the worker could have been asked about.
             let tokens = sum(&|p| p.tokens);
@@ -938,6 +945,10 @@ struct ExpertStats {
     hits: usize,
     misses: usize,
     swaps: usize,
+    /// Times an adapt wanted more swaps than `STRATA_ADAPT_SWAPS` allowed: the guardrail biting.
+    cap_hits: usize,
+    /// Distinct experts routed since the run started: the working set the cache would need to hold.
+    used: usize,
     resident: usize,
     total: usize,
     bytes_per_token: usize,
@@ -1039,6 +1050,8 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
             "hit_rate_pct": if e.hits + e.misses == 0 { 100.0 } else { round1(100.0 * e.hits as f64 / (e.hits + e.misses) as f64) },
             "misses": e.misses,
             "swaps": e.swaps,
+            "cap_hits": e.cap_hits,
+            "used_experts": e.used,
             "resident": e.resident,
             "total": e.total,
             "bytes_per_token": e.bytes_per_token,
@@ -2066,10 +2079,17 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     Ok(false)
                 })?;
                 println!("{}", if dim { "\x1b[0m" } else { "" });
-                // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate.
+                // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate
+                // against the control of the same resident experts chosen at random.
                 let hit = match (h0, r.expert_summary()) {
-                    (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses =>
-                        format!(", expert hit rate {:.1}%", 100.0 * (b.hits - a.hits) as f64 / (b.hits + b.misses - a.hits - a.misses) as f64),
+                    (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses => {
+                        let rate = 100.0 * (b.hits - a.hits) as f64 / (b.hits + b.misses - a.hits - a.misses) as f64;
+                        let random = 100.0 * b.resident as f64 / b.total.max(1) as f64;
+                        format!(
+                            ", expert hit rate {rate:.1}%, where the same experts picked at random would hit {random:.1}% ({} of {} experts used)",
+                            b.used, b.total
+                        )
+                    }
                     _ => String::new(),
                 };
                 say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
@@ -2412,6 +2432,8 @@ fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
         hits: l[0].swap(0, Relaxed) as usize,
         misses: l[1].swap(0, Relaxed) as usize,
         swaps: 0,
+        cap_hits: 0,
+        used: 0,
         resident,
         total: 3 * layers * n_expert,
         bytes_per_token: 0,
@@ -4062,7 +4084,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     let margin_mb = engine.own_margin(&g)?;
     let _own = rusting_strata::config::OWN_ARCHS.contains(&arch).then(|| OwnState::new(margin_mb.as_deref()));
     let (aux_g, m);
-    let mut r = if _own.is_some() {
+    let r = if _own.is_some() {
         let mmproj = engine.mmproj_for(model);
         Runner::Own(match arch {
             "gemma4" => rusting_strata::gemma4::serve(&g, &tok, &name, mmproj.as_deref())?,
@@ -4081,8 +4103,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         m = engine.load_inference_model(&g, aux_g.as_ref())?;
         engine.runner(&m, model)?
     };
-    // Serving decodes one reply after a (usually cached) prompt: fewer, smaller swaps there.
-    if let Runner::Gpu(g) = &mut r { g.set_serve_policy(); }
+    // The expert placement adapts every four tokens by default and tightens on its own when it starts missing
+    // more than a random placement would; nothing here overrides it.
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
@@ -5059,7 +5081,7 @@ mod bench_tests {
     #[test]
     fn bench_record_expert_object_uses_the_printed_numbers() {
         let stats = ExpertStats {
-            hits: 1024, misses: 0, swaps: 3, resident: 10240, total: 10240,
+            hits: 1024, misses: 0, swaps: 3, cap_hits: 0, used: 10240, resident: 10240, total: 10240,
             bytes_per_token: 329_006_694, cached: true, all_fast: true,
         };
         let mut r = result(512, Stat { mean: 2135.7, min: 2129.6, max: 2144.9 }, Stat { mean: 129.5, min: 128.9, max: 129.8 });
