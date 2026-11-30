@@ -424,6 +424,12 @@ does not fit in RAM and the table is on ZFS, its rows are read with `O_DIRECT` i
 `STRATA_DIRECT_ROWS=1` does that on any file system, `STRATA_DIRECT_ROWS=0` never.
 
 Otherwise bytes copied to VRAM are dropped from the page cache (`MADV_DONTNEED`), so on a model close to the machine's
-RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead. `serve` learns
-the placement from the reply (16 swaps every 16 tokens after the prompt); `STRATA_ADAPT_EVERY` and
-`STRATA_ADAPT_SWAPS` override that, and `STRATA_RESET_COUNTS=1` turns on the reply-only placement for other commands.
+RAM the experts that missed VRAM keep their pages; `STRATA_COLD_KEEP=1` only marks them reclaimable instead.
+An expert's place in the pool comes from three memories of the tokens that routed to it, decaying with half-lives of
+20, 450 and 5000 tokens and weighted 0.40, 0.45 and 0.15. Each memory is divided by what an expert routed every token
+would reach in it, so a score is a routings-per-token estimate: an expert routed every token scores 1.0, one routed
+half the tokens 0.5, and the 5000-token tier never outweighs the recent ones no matter how long the run is.
+`serve` learns the placement from the reply (16 swaps every 16 tokens after the prompt, what `STRATA_ADAPT_EVERY` and
+`STRATA_ADAPT_SWAPS` set for other commands); `STRATA_ADAPT_SWAPS=all` puts no cap on a swap round, every expert that
+beats a resident, the way `STRATA_KV_HOST=all` covers every block. The prompt's own heat is not forgotten by fiat, it
+fades with the tiers.

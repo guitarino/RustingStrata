@@ -155,9 +155,9 @@ impl GpuModel<'_> {
             if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
         }
         // The prompt's routing predicts the reply's: place its hot experts now instead of 64 per adapt during decode.
+        // The tiers take care of the prompt's weight on its own: a prompt's routing is long-term memory, and its
+        // 20- and 450-token tiers are gone within a few hundred tokens of the reply, so decode follows the reply.
         self.adapt_experts()?;
-        // Serve: place the prompt's experts for the prefill, then let decode follow the reply's own routing.
-        if self.reset_counts_after_prefill { self.reset_counts(); }
         let s = self.tail();
         let (g, ne) = (&s.gpu, s.m.cfg.n_embd);
         let h = s.bufs["h"].addr();
@@ -187,7 +187,7 @@ impl GpuModel<'_> {
         let mut p = Some(&mut *self);
         while let Some(q) = p {
             if let Some(cache) = q.cache.as_mut() {
-                if adapt && !cache.fully_resident() { cache.settle(q.m, &*q.gpu)?; }
+                if adapt && !cache.fully_resident() { cache.adapt(q.m, &*q.gpu, usize::MAX)?; }
             }
             p = q.next.as_deref_mut();
         }
@@ -681,7 +681,7 @@ impl GpuModel<'_> {
                             lower --chunk (for example --chunk 1024) or --ctx, and try STRATA_NAN_TRACE=1 for a non-finite hidden state", self.pos);
                     }
                     let cache = self.cache.as_mut().unwrap();
-                    cache.record_prompt(il, &ids);
+                    cache.record(il, &ids, self.pos);
                     // Sort (token, j) pairs by expert: slot s holds token xrow[s]; inv maps t * k + j to its slot.
                     let mut off = vec![0usize; c.n_expert + 1];
                     for &e in &ids { off[e as usize + 1] += 1; }

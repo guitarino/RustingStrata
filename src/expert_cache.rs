@@ -1,17 +1,50 @@
 //! Per-expert VRAM cache for routed experts. Experts of equal byte size share a pool of slots; each slot holds one
 //! expert's gate, up and down matrices back to back. A per-layer table maps expert id to slot (-1 = on the CPU).
-//! Routing counts decay over time; `adapt` swaps the coldest resident experts for the hottest missed ones.
+//!
+//! How hot an expert is comes from three exponentially decaying memories of the tokens that routed to it: half-lives
+//! of 20, 450 and 5000 tokens, weighted 0.40, 0.45 and 0.15. Each tier's sum is divided by the ceiling that tier
+//! reaches when an expert is routed every token, so the score is a selections-per-token estimate in 0..1: an expert
+//! routed every token scores 1.0, one routed every other token 0.5. The tiers together catch both the expert that
+//! just appeared and the expert the reply keeps coming back to, which is what a single decay constant cannot do.
+//!
+//! Nothing is stepped for every expert every token: an expert's tier keeps `ln` of the sum of `e^-decay * token`
+//! over the tokens that routed to it, and its score at the current token is one subtraction and one `exp` per tier.
+//! So a token touches only the `k` experts it routed to, and `adapt` needs only those newcomers plus the residents,
+//! never a scan of all 10240 experts.
 
 use crate::backend::{Backend, Buf};
 use crate::model::Model;
 use crate::quant::GgmlType;
 use std::path::PathBuf;
 
-/// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
-const KEEP: f32 = 0.95;
-const LONG_KEEP: f32 = 0.999;
-
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
+
+/// The three recency tiers of the score: half-life in tokens and the share of the score each carries.
+const HALF_LIVES: [f64; 3] = [20.0, 450.0, 5000.0];
+const WEIGHTS: [f64; 3] = [0.40, 0.45, 0.15];
+
+/// One tier: its per-token decay, its weight, and the ceiling `1 / (1 - e^-decay)` its memory reaches when an expert
+/// is routed every token. Dividing by the ceiling makes every tier read as a rate, so the weights are the shares the
+/// user asked for and a long half-life does not win just by integrating more history.
+#[derive(Clone, Copy)]
+struct Tier { weight: f64, decay: f64, ceiling: f64 }
+
+fn tiers() -> [Tier; 3] {
+    let mut t = [Tier { weight: 0.0, decay: 0.0, ceiling: 1.0 }; 3];
+    for i in 0..3 {
+        let d = std::f64::consts::LN_2 / HALF_LIVES[i];
+        t[i] = Tier { weight: WEIGHTS[i], decay: d, ceiling: 1.0 / (1.0 - (-d).exp()) };
+    }
+    t
+}
+
+/// What one routing at the current token is worth: the smallest score a newcomer can have, and the floor a
+/// newcomer must beat to take a slot from a resident.
+fn one_select() -> f64 { tiers().iter().map(|t| t.weight / t.ceiling).sum() }
+
+/// A newcomer takes a slot only if it is this much hotter than the resident it displaces: hysteresis, so a burst of
+/// one-off routings cannot churn the pool.
+const SWAP_MARGIN: f64 = 1.5;
 
 #[derive(Clone, Copy)]
 pub struct Mat { pub ty: GgmlType, pub rows: usize, pub cols: usize, pub off: usize, pub bytes: usize }
@@ -29,18 +62,20 @@ pub struct ExpertCache {
     pools: Vec<Pool>,
     layers: Vec<Option<LayerExperts>>,
     n_expert: usize,
-    /// Decayed routing counts, [layer * n_expert + expert]: they forget in a few hundred tokens, for `adapt`.
-    counts: Vec<f32>,
-    /// The same counts with a memory of some ten thousand tokens: the saved profile and the initial placement. A
-    /// profile of the last reply alone made the next run's placement fit that reply only, and where the placement
-    /// changes the greedy text (CPU and GPU experts round differently), runs alternated between two placements.
-    long: Vec<f32>,
-    /// Routing of the prompt being prefilled, until `settle` folds it into `counts`. Not part of `long`: a prompt has
-    /// thousands of tokens for a reply's hundreds, and a profile made of prompts placed the prompt's experts while
-    /// decode, the only phase that pays for a miss, routed elsewhere (issue #44).
-    prompt: Vec<f32>,
-    /// Sum of one layer's `counts` in steady state (k experts per token, an adapt every 8 tokens).
-    steady: f32,
+    tier: [Tier; 3],
+    /// Per expert (`layer * n_expert + expert`): for each tier, `ln` of the sum of `e^-decay * token` over the
+    /// tokens that routed to this expert. `NEG_INFINITY` = never routed, which reads as a score of 0.
+    heat: Vec<[f64; 3]>,
+    /// The token the scores are read at: the last token whose routing was recorded.
+    now: usize,
+    /// Experts routed per token (`cfg.n_expert_used`): the chunk size of the ids of a verify batch.
+    k: usize,
+    /// Experts routed since the last `adapt`, each once: the only scores that can have risen, so the only
+    /// candidates for a slot.
+    recent: Vec<usize>,
+    /// Generation of the last `adapt` that saw each expert (0 = never), which dedupes `recent`.
+    adapt_gen: u32,
+    seen: Vec<u32>,
     /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
     profile: Option<PathBuf>,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
@@ -59,6 +94,27 @@ pub fn cache_dir() -> PathBuf {
 fn profile_path(m: &Model) -> PathBuf {
     let (c, n) = (&m.cfg, m.w.g.tensors.len());
     cache_dir().join(format!("profile-{}-{}x{}-{n}.f32", c.arch, c.n_layer, c.n_expert))
+}
+
+/// Turn a saved profile into tier scores. The file is one number per expert, whatever run wrote it, so each layer's
+/// values are rescaled to sum to `k`, the routings one token makes: a profile then starts every expert at the rate
+/// it would have in steady state, and decays from there like any other memory. Every tier starts at that rate at
+/// token 0, which is also the score it reads at token 0, so the initial placement is ordered by the profile.
+fn seed_heat(saved: &[f32], layers: usize, n: usize, k: usize, tier: &[Tier; 3]) -> Vec<[f64; 3]> {
+    let mut heat = vec![[f64::NEG_INFINITY; 3]; layers * n];
+    if n == 0 { return heat; }
+    for il in 0..layers {
+        let r = &saved[il * n..(il + 1) * n];
+        let sum: f64 = r.iter().map(|&v| v as f64).sum();
+        if sum <= 0.0 { continue; }
+        let scale = k.max(1) as f64 / sum;
+        for (e, &v) in r.iter().enumerate() {
+            let rate = v as f64 * scale;
+            if rate <= 0.0 { continue; }
+            for (i, t) in tier.iter().enumerate() { heat[il * n + e][i] = (rate * t.ceiling).ln(); }
+        }
+    }
+    heat
 }
 
 impl ExpertCache {
@@ -93,19 +149,16 @@ impl ExpertCache {
         let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS").is_none().then(|| profile_path(m));
-        let counts = profile.as_ref().and_then(|p| std::fs::read(p).ok())
+        let mut saved: Vec<f32> = profile.as_ref().and_then(|p| std::fs::read(p).ok())
             .filter(|b| b.len() >= 4 * c.n_layer * n)
             .map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>())
             .unwrap_or_default();
+        saved.resize(n_layers * n, 0.0); // the MTP layer's slots, when the file predates them
         if let Some(p) = profile.as_ref().filter(|_| frac < 1.0) {
-            crate::say!("expert profile: {}{}", p.display(), if counts.is_empty() { " (none yet: written when the run ends)" } else { "" });
+            crate::say!("expert profile: {}{}", p.display(), if saved.is_empty() { " (none yet: written when the run ends)" } else { "" });
         }
-        let mut long = counts;
-        long.resize(n_layers * n, 0.0);
-        // `counts` start from the profile at the size routing gives them in steady state (k experts per token, an
-        // adapt every 8 tokens), so the first tokens of a run do not move the placement more than later ones.
-        let steady = (c.n_expert_used * 8) as f32 / (1.0 - KEEP);
-        let counts: Vec<f32> = long.chunks(n.max(1)).flat_map(|l| { let s = l.iter().sum::<f32>(); l.iter().map(move |x| if s > 0.0 { x * steady / s } else { 0.0 }) }).collect();
+        let tier = tiers();
+        let heat = seed_heat(&saved, n_layers, n, c.n_expert_used, &tier);
 
         // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
@@ -133,11 +186,11 @@ impl ExpertCache {
                 }),
             });
         }
-        let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
-        // Initial fill: hottest first by profile; ties (and no profile) keep layer order.
+        let mut cache = ExpertCache { pools, layers: out, n_expert: n, tier, heat, now: 0, k: c.n_expert_used,
+            recent: Vec::new(), adapt_gen: 1, seen: vec![0; n_layers * n], profile, recorded: false, swaps: 0 };
+        // Initial fill: hottest first by the profile; ties (and no profile) keep layer order.
         let mut order: Vec<usize> = (0..n_layers * n).filter(|&i| cache.layers[i / n].is_some()).collect();
-        order.sort_by(|&a, &b| cache.counts[b].total_cmp(&cache.counts[a]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| cache.score_at(b).total_cmp(&cache.score_at(a)).then(a.cmp(&b)));
         // The experts that fit, read ahead in upload order.
         let mut room: Vec<usize> = cache.pools.iter().map(|p| p.buf.len() / p.slot_bytes).collect();
         let order: Vec<usize> = order.into_iter().filter(|&i| { let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool]; *r > 0 && { *r -= 1; true } }).collect();
@@ -214,60 +267,123 @@ impl ExpertCache {
         Some((lx.table_dev.addr(), base, stride, self.pools[lx.pool].slot_bytes))
     }
 
-    pub fn record(&mut self, il: usize, ids: &[i32]) {
+    /// The tokens in `ids` (the `k` routings of each token of the forward, starting at position `first`) just ran:
+    /// fold them into the three tiers of those experts' scores. This is the only per-token work the cache does.
+    pub fn record(&mut self, il: usize, ids: &[i32], first: usize) {
         self.recorded = true;
-        for &e in ids {
-            self.counts[il * self.n_expert + e as usize] += 1.0;
-            self.long[il * self.n_expert + e as usize] += 1.0;
-        }
-    }
-
-    /// Routing of a prefill chunk, for `settle`.
-    pub fn record_prompt(&mut self, il: usize, ids: &[i32]) {
-        for &e in ids { self.prompt[il * self.n_expert + e as usize] += 1.0; }
-    }
-
-    /// After a prefill: the prompt's routing joins `counts`, scaled back to steady-state size, and the placement
-    /// follows. A long prompt still decides the placement the reply starts with. `STRATA_PREFILL_PROTECT=1` makes it
-    /// blend gently instead (25% of steady state) and swap at most 10% of each pool's slots, so it does not flush the
-    /// hot decode cache; `strict` swaps nothing. Off by default: on Qwen3.6-35B-A3B (8k prompt, 128-token reply) it
-    /// lowered the reply's expert hit rate from 83% to 76%.
-    pub fn settle(&mut self, m: &Model, gpu: &dyn Backend) -> anyhow::Result<()> {
-        let n = self.n_expert;
-        let mode = std::env::var("STRATA_PREFILL_PROTECT").unwrap_or_default();
-        if self.profile.is_some() && !mode.eq_ignore_ascii_case("strict") {
-            let protect = !mode.is_empty() && mode != "0";
-            let prompt_cap = if protect { 0.25 * self.steady } else { f32::INFINITY };
-            for il in 0..self.layers.len() {
-                let r = il * n..(il + 1) * n;
-                let psum: f32 = self.prompt[r.clone()].iter().sum();
-                let pscale = if psum > prompt_cap { prompt_cap / psum } else { 1.0 };
-                for i in r.clone() { self.counts[i] += self.prompt[i] * pscale; }
-                let sum = self.counts[r.clone()].iter().sum::<f32>();
-                if sum > self.steady { for i in r { self.counts[i] *= self.steady / sum; } }
+        let k = self.k.max(1);
+        for (t, chunk) in ids.chunks(k).enumerate() {
+            let tok = first + t;
+            for &e in chunk {
+                let i = il * self.n_expert + e as usize;
+                if i >= self.heat.len() { continue; }
+                for (j, tier) in self.tier.iter().enumerate() {
+                    // logsumexp of the expert's tier memory and this routing's event, max-shifted so the sum of
+                    // exponentials never overflows: the score is bounded by the tier's ceiling, not by the token
+                    // number.
+                    let s = &mut self.heat[i][j];
+                    let event = tier.decay * tok as f64;
+                    let m = s.max(event);
+                    *s = m + (( *s - m).exp() + (event - m).exp()).ln();
+                }
+                if self.seen[i] != self.adapt_gen { self.seen[i] = self.adapt_gen; self.recent.push(i); }
             }
-            let max_swaps = if protect {
-                let min_pool = self.pools.iter().map(|p| p.owner.len()).filter(|&l| l > 0).min().unwrap_or(0);
-                (min_pool / 10).max(1)
-            } else {
-                usize::MAX
-            };
-            self.swap(m, gpu, max_swaps)?;
         }
-        self.prompt.fill(0.0);
+        // `now` is the token number of the last token whose routing was recorded: the same token the proposal's
+        // `token_n` is, so a routing that just happened scores its full weight.
+        let nt = (ids.len() / k).max(1);
+        self.now = self.now.max(first + nt - 1);
+    }
+
+    /// Score of expert `e` of layer `il` at the current token: an estimate of how often this token's routing picks
+    /// it, in 0..1.
+    pub fn score(&self, il: usize, e: usize) -> f64 { self.score_at(il * self.n_expert + e) }
+
+    /// One tier's contribution to `score`, for the tests and for anyone wanting to see which tier is carrying an
+    /// expert.
+    pub fn tier_score(&self, tier: usize, il: usize, e: usize) -> f64 {
+        self.tier_at(tier, il * self.n_expert + e)
+    }
+
+    fn score_at(&self, i: usize) -> f64 {
+        let mut s = 0.0;
+        for j in 0..self.tier.len() { s += self.tier_at(j, i); }
+        s
+    }
+
+    fn tier_at(&self, j: usize, i: usize) -> f64 {
+        let t = self.tier[j];
+        // `heat` is ln of the sum of events; subtracting the current token's event divides by e^(-decay * now) in
+        // one step, and the ceiling turns that sum into the rate an expert routed every token would have.
+        (self.heat[i][j] - t.decay * self.now as f64).exp() * t.weight / t.ceiling
+    }
+
+    /// Which slots an `adapt` would move, per pool: the hottest expert routed since the last adapt for the coldest
+    /// resident, as long as the newcomer beats it by the margin. `max_swaps` is the cap (`usize::MAX` for `all`,
+    /// i.e. every newcomer that clears the margin). Pure (no device, no model), so the rule is testable without a
+    /// card. Returns (expert index, slot) pairs.
+    fn swap_plan(&self, max_swaps: usize) -> Vec<(usize, usize)> {
+        let n = self.n_expert;
+        let mut plan = Vec::new();
+        for p in 0..self.pools.len() {
+            let mut hot: Vec<usize> = self.recent.iter().copied()
+                .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0))
+                .collect();
+            hot.sort_by(|&a, &b| self.score_at(b).total_cmp(&self.score_at(a)));
+            hot.truncate(max_swaps);
+            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
+            cold.sort_by(|&a, &b| self.score_at_idx(p, a).total_cmp(&self.score_at_idx(p, b)));
+            cold.truncate(max_swaps);
+            for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
+                if self.score_at(h) < self.score_at_idx(p, slot) * SWAP_MARGIN + one_select() { break; }
+                plan.push((h, slot));
+            }
+        }
+        plan
+    }
+
+    fn score_at_idx(&self, pool: usize, slot: usize) -> f64 {
+        let (il, e) = self.pools[pool].owner[slot];
+        self.score_at(il * self.n_expert + e)
+    }
+
+    /// Move the hottest experts seen since the last `adapt` into the slots of the coldest residents. The scores are
+    /// read at the current token, so nothing decays in place: an expert's score is always evaluated against the
+    /// token being decoded, which is why the cadence of `adapt` does not change what is hot, only how often slots
+    /// move.
+    pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
+        if self.profile.is_none() { return Ok(()); }
+        let plan = self.swap_plan(max_swaps);
+        let mut touched = Vec::new();
+        for &(i, slot) in &plan {
+            let il = i / self.n_expert;
+            let e = i % self.n_expert;
+            let p = self.layers[il].as_ref().unwrap().pool;
+            let (oil, oe) = self.pools[p].owner[slot];
+            self.layers[oil].as_mut().unwrap().table[oe] = -1;
+            self.pools[p].owner[slot] = (il, e);
+            self.place(m, gpu, il, e, slot, false)?;
+            touched.extend([oil, il]);
+            self.swaps += 1;
+        }
+        touched.sort();
+        touched.dedup();
+        for il in touched { self.sync_table(gpu, il)?; }
+        self.adapt_gen += 1;
+        self.recent.clear();
         Ok(())
     }
 
-    /// Top `top_k` hottest non-resident experts of `next_il` (by short-term `counts`, falling back to `long`),
-    /// returned as `(ptr, len)` mmap byte ranges for asynchronous NVMe read-ahead (`Prefetch::send`) while layer
-    /// `il` computes on the GPU.
+    /// Top `top_k` hottest non-resident experts of `next_il` (by the tiered score at the current token), returned as
+    /// `(ptr, len)` mmap byte ranges for asynchronous NVMe read-ahead (`Prefetch::send`) while layer `il` computes
+    /// on the GPU.
     pub fn cold_ranges_for_next(&self, m: &Model, next_il: usize, top_k: usize) -> Vec<(usize, usize)> {
         let Some(lx) = self.layers.get(next_il).and_then(|l| l.as_ref()) else { return Vec::new() };
         let n = self.n_expert;
         let base = next_il * n;
         let mut cands: Vec<usize> = (0..n).filter(|&e| lx.table[e] < 0).collect();
         if cands.is_empty() { return Vec::new(); }
-        let score = |e: usize| self.counts[base + e] + 0.01 * self.long[base + e];
+        let score = |e: usize| self.score_at(base + e);
         smallest(&mut cands, top_k, |&a, &b| score(b).total_cmp(&score(a)));
         let mut rs = Vec::with_capacity(cands.len() * 3);
         for (name, mat) in MATS.iter().zip(&lx.mats) {
@@ -279,67 +395,32 @@ impl ExpertCache {
         rs
     }
 
-    /// Forget the short-term routing counts: the prompt's thousands of tokens no longer outweigh the reply's first
-    /// tokens, so `adapt` follows the text being decoded instead of the prompt that produced it.
-    pub fn reset_counts(&mut self) { self.counts.fill(0.0); }
-
-    /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
-    pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
-        if self.profile.is_none() { return Ok(()); }
-        for c in &mut self.counts { *c *= KEEP; }
-        for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
-    }
-
-    fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
-        let n = self.n_expert;
-        for p in 0..self.pools.len() {
-            let mut hot: Vec<usize> = (0..self.counts.len())
-                .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
-            smallest(&mut hot, max_swaps, |&a, &b| self.counts[b].total_cmp(&self.counts[a]));
-            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            let cnt = |s: usize, me: &Self| { let (il, e) = me.pools[p].owner[s]; me.counts[il * n + e] };
-            smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
-            let mut touched = Vec::new();
-            for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
-                let (oil, oe) = self.pools[p].owner[slot];
-                self.layers[oil].as_mut().unwrap().table[oe] = -1;
-                self.pools[p].owner[slot] = (h / n, h % n);
-                self.place(m, gpu, h / n, h % n, slot, false)?;
-                touched.extend([oil, h / n]);
-                self.swaps += 1;
-            }
-            touched.sort();
-            touched.dedup();
-            for il in touched { self.sync_table(gpu, il)?; }
-        }
-        Ok(())
-    }
-
+    /// Bytes of the saved profile, one f32 per expert: the score each expert has at the end of the run, so the next
+    /// run starts where this one left off.
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else { return Ok(()) };
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
         // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros (R2b).
-        if !self.recorded { return Ok(()); }
+        if !self.recorded { return Ok(()) };
         std::fs::create_dir_all(profile.parent().unwrap())?;
         // Layers of other caches (a model split over devices) keep the counts their caches saved.
         let existing: Vec<f32> = std::fs::read(profile).unwrap_or_default().chunks_exact(4)
             .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
-        let all = profile_update(&existing, self.n_expert, &self.long, &moe);
+        let held: Vec<f32> = (0..self.layers.len()).flat_map(|il| (0..self.n_expert).map(move |e| self.score(il, e) as f32)).collect();
+        let all = profile_update(&existing, self.n_expert, &held, &moe);
         std::fs::write(profile, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
         Ok(())
     }
 }
 
 /// The counts to save: `existing` (the file's, other caches' layers included) with every layer this cache holds
-/// replaced by its `long` counts. Pure, so the "do not clobber the profile" rule is tested without a device.
-fn profile_update(existing: &[f32], n_expert: usize, long: &[f32], moe: &[bool]) -> Vec<f32> {
+/// replaced by its scores. Pure, so the "do not clobber the profile" rule is tested without a device.
+fn profile_update(existing: &[f32], n_expert: usize, held: &[f32], moe: &[bool]) -> Vec<f32> {
     let mut all = existing.to_vec();
-    all.resize(all.len().max(long.len()), 0.0);
-    for (il, &held) in moe.iter().enumerate() {
-        if held { all[il * n_expert..(il + 1) * n_expert].copy_from_slice(&long[il * n_expert..(il + 1) * n_expert]); }
+    all.resize(all.len().max(held.len()), 0.0);
+    for (il, &held_layer) in moe.iter().enumerate() {
+        if held_layer { all[il * n_expert..(il + 1) * n_expert].copy_from_slice(&held[il * n_expert..(il + 1) * n_expert]); }
     }
     all
 }
@@ -359,8 +440,8 @@ mod tests {
     use super::*;
 
     /// A cache over `layers` MoE layers of `n` experts with one pool of `layers * n` slots of 128 bytes; the first
-    /// `resident` experts of every layer are placed. No model and no device: the placement flags are the whole state
-    /// the fast path and `save_profile` read.
+    /// `resident` experts of every layer are placed. No model and no device: the placement flags and the scores are
+    /// the whole state the fast path, `swap_plan` and `save_profile` read.
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
         let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
         let ls = (0..layers).map(|_| Some(LayerExperts {
@@ -369,8 +450,9 @@ mod tests {
             table: vec![-1; n],
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
+        let mut c = ExpertCache { pools: vec![pool], layers: ls, n_expert: n, tier: tiers(),
+            heat: vec![[f64::NEG_INFINITY; 3]; layers * n], now: 0, k: 1,
+            recent: Vec::new(), adapt_gen: 1, seen: vec![0; layers * n], profile, recorded: false, swaps: 0 };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));
@@ -399,6 +481,182 @@ mod tests {
         assert_eq!(c.token_bytes(8), 3 * 8 * 128);
     }
 
+    /// The incremental log-sum-exp is exactly the direct sum over the routings, at the token it is read.
+    #[test]
+    fn the_incremental_score_is_the_sum_of_the_decayed_routings() {
+        let events: [(usize, usize); 6] = [(0, 1), (3, 1), (7, 2), (9, 1), (200, 1), (4000, 2)];
+        let mut c = fake(1, 4, 0, None);   // k = 1: each `record` is one token's routing of one expert
+        for &(tok, e) in &events { c.record(0, &[e as i32], tok); }
+        let direct = |e: usize| {
+            let mut s = 0.0;
+            for tier in tiers() {
+                let sum: f64 = events.iter().filter(|&&(_, x)| x == e)
+                    .map(|&(tok, _)| (-tier.decay * (c.now - tok) as f64).exp()).sum();
+                s += tier.weight * sum / tier.ceiling;
+            }
+            s
+        };
+        for e in 0..4 { assert!((c.score(0, e) - direct(e)).abs() < 1e-12, "expert {e}: {} vs {}", c.score(0, e), direct(e)); }
+    }
+
+    /// The tiers as the proposal has them, and the ceiling that keeps each one a rate.
+    #[test]
+    fn tiers_are_the_three_half_lives_and_weights() {
+        let t = tiers();
+        for (i, &hl) in HALF_LIVES.iter().enumerate() {
+            assert!((t[i].decay - std::f64::consts::LN_2 / hl).abs() < 1e-12);
+            assert!((t[i].weight - WEIGHTS[i]).abs() < 1e-12);
+            assert!((t[i].ceiling - 1.0 / (1.0 - (-t[i].decay).exp())).abs() < 1e-12);
+        }
+        assert!((WEIGHTS.iter().sum::<f64>() - 1.0).abs() < 1e-12, "the weights are shares");
+        assert!((one_select() - t.iter().map(|x| x.weight / x.ceiling).sum::<f64>()).abs() < 1e-12);
+    }
+
+    /// An expert routed every token for many half-lives scores 1.0, and each tier carries its weight: without the
+    /// ceiling the 5000-token tier would be worth far more than its 0.15.
+    #[test]
+    fn a_steady_expert_scores_one_in_the_proportion_of_its_tiers() {
+        let mut c = fake(1, 4, 0, None);
+        for t in 0..50_000 { c.record(0, &[1], t); }
+        let s = c.score(0, 1);
+        assert!((s - 1.0).abs() < 1e-3, "routing every token scores 1, got {s}");
+        for (i, &w) in WEIGHTS.iter().enumerate() {
+            let share = c.tier_score(i, 0, 1) / s;
+            assert!((share - w).abs() < 1e-3, "tier {i} carries {:.3}, asked {w}", share);
+        }
+        assert_eq!(c.score(0, 2), 0.0, "an expert never routed scores 0");
+    }
+
+    /// Each tier halves over its own half-life, and the whole score stays bounded: no score ever explodes, and no
+    /// timestamp is stored.
+    #[test]
+    fn each_tier_halves_over_its_half_life_and_the_score_stays_bounded() {
+        let mut c = fake(1, 4, 0, None);
+        c.record(0, &[3], 100);
+        for (i, &hl) in HALF_LIVES.iter().enumerate() {
+            c.now = 100;
+            let one = c.tier_score(i, 0, 3);
+            c.now = 100 + hl as usize;
+            let later = c.tier_score(i, 0, 3);
+            assert!((later - one / 2.0).abs() < 1e-12, "tier {i}: {} after one half-life, expected half of {one}", later);
+        }
+        // A long run at huge token numbers still gives a sane score: the logsumexp is max-shifted, so nothing
+        // explodes and the score is still a rate.
+        let mut d = fake(1, 4, 0, None);
+        for t in 0..1000 { d.record(0, &[1], 5_000_000 + t); }
+        let s = d.score(0, 1);
+        assert!(s > 0.5 && s <= 1.0 + 1e-12, "5M tokens in, the score is still a rate, got {s}");
+        assert!(d.heat.iter().all(|h| h.iter().all(|v| v.is_finite() || *v == f64::NEG_INFINITY)),
+            "the tier sums stay finite (a never-routed expert is still -inf)");
+    }
+
+    /// A resident that stops being used loses its slot to an expert the reply actually keeps routing, and the
+    /// hysteresis keeps a newcomer that is only a little hotter out of the pool.
+    #[test]
+    fn swap_plan_moves_slots_from_cold_residents_to_recent_hot_experts() {
+        let mut c = fake(1, 8, 4, Some(PathBuf::from("none")));
+        // Experts 0..3 are resident and never used. 4 is routed every token, 5 twice.
+        for t in 0..1000 { c.record(0, &[4], t); }
+        c.record(0, &[5], 1001); c.record(0, &[5], 1002);
+        let plan = c.swap_plan(8);
+        assert_eq!(plan.len(), 2, "both newcomers beat never-used residents");
+        assert_eq!(plan[0].0, 4, "the hottest newcomer goes first");
+        // The short tier is saturated at its weight, three tokens after the last routing of expert 4 (the two
+        // routings of expert 5 moved `now` to 1002).
+        let short = 0.4 * (-tiers()[0].decay * 3.0).exp();
+        assert!((c.tier_score(0, 0, 4) - short).abs() < 1e-9, "the 20-token tier sits at its weight, decayed by the tokens since: {}", c.tier_score(0, 0, 4));
+        assert!(c.score(0, 4) < 1.0, "1000 tokens is only two 450-token half-lives, so the score is still climbing: {}", c.score(0, 4));
+        assert!(c.score(0, 5) > one_select(), "two routings are worth more than one");
+        assert_eq!(plan[0].1, 0, "the coldest resident gives up its slot first");
+
+        // One routing is enough to take a slot from an expert that was never routed at all.
+        let mut c = fake(1, 8, 1, Some(PathBuf::from("none")));
+        c.record(0, &[5], 7);
+        let plan = c.swap_plan(8);
+        assert_eq!(plan, vec![(5, 0)], "a single routing beats a resident with no heat at all");
+        // Applying it: expert 5 now holds the only slot, so its own routings have nobody to displace.
+        c.layers[0].as_mut().unwrap().table[5] = 0;
+        c.pools[0].owner[0] = (0, 5);
+        c.adapt_gen += 1; c.recent.clear();
+        c.record(0, &[5], 8);
+        assert!(c.swap_plan(8).is_empty(), "a resident routed again is not a candidate for its own slot");
+
+        // The cap only caps: with `all` (usize::MAX) every newcomer that clears the margin moves.
+        let mut c = fake(1, 8, 2, Some(PathBuf::from("none")));   // experts 0 and 1 hold the slots
+        for t in 0..100 { c.record(0, &[2], t); c.record(0, &[3], t); }
+        assert_eq!(c.swap_plan(1).len(), 1, "a cap of one moves only the hottest newcomer");
+        assert_eq!(c.swap_plan(usize::MAX).len(), 2, "all moves both newcomers that beat a cold resident");
+
+        // A resident that is used constantly is not displaced by a sparsely routed newcomer.
+        let mut c = fake(1, 8, 1, Some(PathBuf::from("none")));
+        for t in 0..10000 { c.record(0, &[0], t); }
+        for t in 0..10000 { if t % 3 == 0 { c.record(0, &[4], t); } }
+        assert!(c.score(0, 0) > c.score(0, 4), "the resident is hotter than the newcomer");
+        assert!(c.swap_plan(8).is_empty(), "a newcomer has to beat the resident by the margin, not just be present");
+    }
+
+    /// The comparison `swap_plan` makes is between scores read at the same token. No resident is stepped per token:
+    /// an expert used 459 tokens ago is colder than one used 9 tokens ago because both are evaluated against `now`.
+    #[test]
+    fn a_resident_is_compared_at_the_current_token_not_at_the_one_it_was_used() {
+        let mut c = fake(1, 8, 2, Some(PathBuf::from("none")));   // experts 0 and 1 hold slots 0 and 1
+        c.record(0, &[1], 0);                        // resident 1: routed once, 459 tokens ago
+        for t in 450..459 { c.record(0, &[0], t); }  // resident 0: routed just now
+        for t in 440..460 { c.record(0, &[4], t); }  // the newcomer
+        assert_eq!(c.now, 459);
+        assert!(c.score(0, 1) < c.score(0, 0), "the older routing decays before the comparison: {} vs {}",
+            c.score(0, 1), c.score(0, 0));
+        let plan = c.swap_plan(usize::MAX);
+        assert_eq!(plan[0].1, 1, "the coldest resident is the one used longest ago, not the lowest slot number");
+        assert_eq!(plan[0].0, 4, "and the newcomer took it because it is hotter at this token");
+    }
+
+    /// A burst that ended long ago is cold even in the 5000-token tier; what is being routed now is hot.
+    #[test]
+    fn an_old_burst_cools_and_a_recent_one_warms() {
+        let mut c = fake(1, 8, 0, None);
+        for t in 0..100 { c.record(0, &[1], t); }
+        for t in 10000..10100 { c.record(0, &[2], t); }
+        assert!(c.score(0, 2) > 10.0 * c.score(0, 1), "the expert the reply is routing now is hotter: {} vs {}",
+            c.score(0, 2), c.score(0, 1));
+        assert!(c.score(0, 1) < 0.01, "the burst from 10000 tokens ago has decayed to {}", c.score(0, 1));
+    }
+
+    /// The cadence of `adapt` does not change what is hot: the scores are read at the current token, so nothing is
+    /// multiplied by a keep factor every `adapt_every` tokens.
+    #[test]
+    fn scores_do_not_depend_on_the_adapt_cadence() {
+        let mut a = fake(1, 4, 0, None);
+        let mut b = fake(1, 4, 0, None);
+        for t in 0..500 {
+            a.record(0, &[1], t);
+            b.record(0, &[1], t);
+        }
+        assert!((a.score(0, 1) - b.score(0, 1)).abs() < 1e-12);
+        a.adapt_gen += 1; a.recent.clear();
+        assert!((a.score(0, 1) - b.score(0, 1)).abs() < 1e-12, "an adapt clears the candidate list, not the heat");
+    }
+
+    /// A saved profile from a previous run seeds the tiers so every expert starts at its rate, whatever units the
+    /// file was written in.
+    #[test]
+    fn a_saved_profile_seeds_scores_as_rates() {
+        let t = tiers();
+        // Old files stored raw counts (a layer's counts summed to `k` / (1 - keep)); new ones store the scores.
+        // Either way a layer's values are rescaled to sum to `k`, the routings one token makes.
+        let legacy: Vec<f32> = vec![30.0, 60.0, 30.0, 0.0];
+        let h = seed_heat(&legacy, 1, 4, 2, &t);
+        let c = ExpertCache { pools: vec![Pool { buf: Buf::new(0, 4 * 128, ()), slot_bytes: 128, owner: Vec::new() }],
+            layers: vec![Some(LayerExperts { pool: 0, mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
+                table: vec![-1; 4], table_dev: Buf::new(0, 4 * 4, ()) })],
+            n_expert: 4, tier: t, heat: h, now: 0, k: 2, recent: Vec::new(), adapt_gen: 1, seen: vec![0; 4],
+            profile: None, recorded: false, swaps: 0 };
+        assert!((c.score(0, 1) - 1.0).abs() < 1e-9, "the profile's hottest expert starts at its rate");
+        assert!((c.score(0, 0) - 0.5).abs() < 1e-9);
+        assert_eq!(c.score(0, 3), 0.0, "a profile that never used an expert leaves it cold");
+        assert!(c.score_at(1) > c.score_at(0), "the initial fill takes the profile's hottest expert first");
+    }
+
     /// R2b: a fully resident run records nothing, so `save_profile` must leave the file as it was (no zeroing of a
     /// saved profile, no creation of one).
     #[test]
@@ -416,39 +674,44 @@ mod tests {
         assert_eq!(std::fs::read(&f).unwrap(), before, "a run without a record must not rewrite the profile");
 
         // A run that did record does write, and only for the layers this cache holds.
-        c.record(0, &[1, 3]);
+        c.record(0, &[1, 3], 0);
         c.save_profile().unwrap();
         let after: Vec<f32> = std::fs::read(&f).unwrap().chunks_exact(4).map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
-        assert_eq!(&after[..4], &[0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(&after[4..], &[1.0; 4], "the other layer still holds its saved counts");
+        assert!(after[1] > 0.0 && after[3] > 0.0, "the routed experts are saved with a score");
+        assert_eq!(after[0], 0.0);
+        assert_eq!(&after[4..], &[1.0; 4], "the other layer still holds its saved scores");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// R2b: the merge keeps the counts of layers owned by another cache (a model split over devices).
+    /// R2b: the merge keeps the scores of layers owned by another cache (a model split over devices).
     #[test]
     fn profile_update_keeps_other_caches_layers() {
         let existing = [9.0f32; 8];
-        let long = [1.0f32; 8];
-        let all = profile_update(&existing, 4, &long, &[true, false]);
+        let held = [1.0f32; 8];
+        let all = profile_update(&existing, 4, &held, &[true, false]);
         assert_eq!(&all[..4], &[1.0; 4]);
         assert_eq!(&all[4..], &[9.0; 4]);
         let longer = profile_update(&existing, 4, &[1.0; 12], &[true, false, true]);
-        assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's counts");
+        assert_eq!(longer.len(), 12, "a longer profile grows without losing the file's scores");
     }
 
+    /// The prompt's routing is part of the heat like any other token: a long prompt places its hot experts, and the
+    /// short tiers let the reply take over within a couple of hundred tokens.
     #[test]
-    fn prefill_protect_blends_gently_and_preserves_hot_decode_counts() {
+    fn prompt_heat_fades_as_the_reply_runs() {
         let mut c = fake(1, 4, 2, None);
-        // Simulate hot decode experts 0 and 1, then a huge prompt hitting cold experts 2 and 3.
-        c.counts = vec![40.0, 40.0, 0.0, 0.0];
-        c.steady = 80.0;
-        c.record_prompt(0, &[2, 2, 2, 2, 3, 3, 3, 3]);
-        // Under default protection, prompt contribution is capped at 0.25 * steady = 20.0 total (10 each),
-        // so hot decode experts 0 and 1 stay strictly hotter than cold prompt experts 2 and 3.
-        let psum: f32 = c.prompt[..4].iter().sum();
-        let cap = 0.25 * c.steady;
-        let pscale = if psum > cap { cap / psum } else { 1.0 };
-        for i in 0..4 { c.counts[i] += c.prompt[i] * pscale; }
-        assert!(c.counts[0] > c.counts[2] && c.counts[1] > c.counts[3]);
+        c.k = 2;
+        // A 4000-token prompt routes experts 2 and 3.
+        for t in 0..4000 { c.record(0, &[2, 3], t); }
+        let hot = c.score(0, 2);
+        // The reply routes experts 0 and 1 instead, for 300 tokens.
+        for t in 4000..4300 { c.record(0, &[0, 1], t); }
+        assert!(hot > 0.0, "the prompt's experts are still warm: {hot}");
+        assert!(c.score(0, 2) < hot, "the prompt's heat decays as the reply runs: {} after 300 reply tokens, {hot} at the prompt's end",
+            c.score(0, 2));
+        assert!(c.score(0, 0) > c.score(0, 2), "the reply's own routing outvotes the prompt within 300 tokens: {} vs {}",
+            c.score(0, 0), c.score(0, 2));
+        assert!(c.tier_score(0, 0, 2) < 1e-4, "the prompt's heat left the 20-token tier: {}", c.tier_score(0, 0, 2));
+        assert!(c.tier_score(2, 0, 2) > c.tier_score(0, 0, 2), "what is left of it is the long tier");
     }
 }

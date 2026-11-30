@@ -4081,8 +4081,8 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
         m = engine.load_inference_model(&g, aux_g.as_ref())?;
         engine.runner(&m, model)?
     };
-    // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
-    if let Runner::Gpu(g) = &mut r { g.set_decode_only(true); }
+    // Serving decodes one reply after a (usually cached) prompt: fewer, smaller swaps there.
+    if let Runner::Gpu(g) = &mut r { g.set_serve_policy(); }
     {
         let mut st = s.stats.lock().unwrap();
         st.loading = false;
