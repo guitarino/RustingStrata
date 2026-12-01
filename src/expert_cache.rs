@@ -13,10 +13,15 @@
 //! never a scan of all 10240 experts.
 //!
 //! How well the placement is doing is measured against a control: the experts that fit in VRAM picked at random
-//! would hit `resident / total` of the routings. When the measured hit rate falls below that, the medium memory is
-//! holding the wrong experts, so the cache leans on the short one (0.40 to 0.60, the 450-token tier giving 0.45 to
-//! 0.25) and adapts more often, halving both the interval and the swap cap together so the uploads per token stay
-//! the same. Beating chance again walks the ladder back down.
+//! would hit `resident / total` of the routings, and the most a cache of that size could ever hit is
+//! `min(resident, k) / k` of them. When the measured hit rate falls below chance, the medium memory is holding the
+//! wrong experts, so the cache leans on the short one (0.40 to 0.60, the 450-token tier giving 0.45 to 0.25) and
+//! adapts more often, halving both the interval and the swap cap together so the uploads per token stay the same.
+//! Beating chance again walks the ladder back down.
+//!
+//! The same measurement sets the eviction gate: the coldest resident's score is multiplied by `harden_factor`
+//! before a newcomer is compared with it. Below 1 while the placement is losing to chance, so the wrong experts
+//! are evicted easily; up to 1.5 while it is beating chance, so a working set is left alone.
 
 use crate::backend::{Backend, Buf};
 use crate::model::Model;
@@ -35,6 +40,27 @@ const HALF_LIVES: [f64; 3] = [20.0, 450.0, 5000.0];
 /// 450-token memory hands 0.20 of its share to the 20-token one. The 5000-token tier is left alone.
 const WEIGHTS: [f64; 3] = [0.40, 0.45, 0.15];
 const STALE_WEIGHTS: [f64; 3] = [0.60, 0.25, 0.15];
+
+/// The bounds of the eviction gate, see [`harden_factor`].
+const HARDEN_MAX: f64 = 1.5;
+const HARDEN_MIN: f64 = 0.0;
+
+/// The eviction gate. At a hit rate of exactly chance the gate is 1.0, the plain comparison. Losing to chance
+/// softens it linearly to [`HARDEN_MIN`] as the rate goes to 0; beating chance hardens it linearly to
+/// [`HARDEN_MAX`] as the rate approaches the most a cache of this size could hit, which makes a resident scoring
+/// 2/3 or more unmovable.
+fn harden_factor(hits: f64, random: f64, max: f64) -> f64 {
+    if random <= 0.0 {
+        return 1.0; // nothing resident: there is nothing to defend
+    }
+    if hits < random {
+        (hits / random).clamp(HARDEN_MIN, 1.0)
+    } else if max > random {
+        1.0 + (HARDEN_MAX - 1.0) * ((hits - random) / (max - random)).clamp(0.0, 1.0)
+    } else {
+        HARDEN_MAX // every expert resident: there is nothing to evict anyway
+    }
+}
 
 /// One tier: its per-token decay, its weight, and the ceiling `1 / (1 - e^-decay)` its memory reaches when an expert
 /// is routed every token. Dividing by the ceiling makes every tier read as a rate, so the weights are the shares the
@@ -121,6 +147,11 @@ pub struct ExpertCache {
     win_sel: usize,
     /// The hit rate a random set of the resident experts would get: the control the measured rate is compared to.
     random_hit: f64,
+    /// The most a cache of this size could ever hit: `min(resident, k) / k` per layer, since a token routes `k`
+    /// experts and at most that many of them can be resident.
+    max_hit: f64,
+    /// The eviction gate of the last measurement, see [`harden_factor`].
+    harden: f64,
     /// Experts this run has routed at least once: the set the cache has to hold to miss nothing.
     used: Vec<bool>,
     used_count: usize,
@@ -319,6 +350,8 @@ impl ExpertCache {
             win_hits: 0,
             win_sel: 0,
             random_hit: 0.0,
+            max_hit: 0.0,
+            harden: 1.0,
             used: vec![false; n_layers * n],
             used_count: 0,
             cap_hits: 0,
@@ -368,6 +401,7 @@ impl ExpertCache {
             cache.sync_table(gpu, il)?;
         }
         cache.random_hit = cache.resident_count() as f64 / cache.total_experts().max(1) as f64;
+        cache.max_hit = cache.ceiling();
         Ok(cache)
     }
 
@@ -433,6 +467,26 @@ impl ExpertCache {
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
     pub fn fully_resident(&self) -> bool {
         self.total_experts() > 0 && self.resident_count() == self.total_experts()
+    }
+
+    /// The most a cache of this size could ever hit: a token routes `k` experts in each cached layer and at most
+    /// `min(resident, k)` of them are in VRAM, averaged over the cached layers.
+    fn ceiling(&self) -> f64 {
+        let k = self.k.max(1);
+        let mut per = vec![0usize; self.layers.len()];
+        for p in &self.pools {
+            for &(il, _) in &p.owner {
+                per[il] += 1;
+            }
+        }
+        let (mut sum, mut cached) = (0.0, 0usize);
+        for (il, &c) in per.iter().enumerate() {
+            if self.layers[il].is_some() {
+                cached += 1;
+                sum += c.min(k) as f64 / k as f64;
+            }
+        }
+        if cached == 0 { 1.0 } else { sum / cached as f64 }
     }
 
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
@@ -503,6 +557,18 @@ impl ExpertCache {
     pub fn random_hit(&self) -> f64 {
         self.random_hit
     }
+    /// The most this cache could ever hit, the top of the gate's range.
+    pub fn max_hit(&self) -> f64 {
+        self.max_hit
+    }
+    /// The eviction gate of the last measurement.
+    pub fn harden(&self) -> f64 {
+        self.harden
+    }
+    /// Hits and routings since the last adapt: the window the gate and the staleness are measured on.
+    pub fn window(&self) -> (usize, usize) {
+        (self.win_hits, self.win_sel)
+    }
     /// Distinct experts this run has routed: the working set the cache would need to hold to miss nothing.
     pub fn experts_used(&self) -> usize {
         self.used_count
@@ -522,16 +588,20 @@ impl ExpertCache {
     /// adapt. A placement that hits less than the same experts picked at random is holding the wrong
     /// experts: lean on the 20-token memory and adapt more often. A placement beating chance relaxes.
     fn step_staleness(&mut self) {
-        if self.win_sel > 0 && self.random_hit > 0.0 {
+        if self.win_sel > 0 {
             let hits = self.win_hits as f64 / self.win_sel as f64;
-            let step = 1.0 / self.levels.max(1) as f64;
-            self.staleness = if hits < self.random_hit {
-                (self.staleness + step).min(1.0)
-            } else {
-                (self.staleness - step).max(0.0)
-            };
-            for (i, t) in self.tier.iter_mut().enumerate() {
-                t.weight = WEIGHTS[i] + (STALE_WEIGHTS[i] - WEIGHTS[i]) * self.staleness;
+            // The gate follows the measurement at once; the ladder is smoothed, one step per adapt.
+            self.harden = harden_factor(hits, self.random_hit, self.max_hit);
+            if self.random_hit > 0.0 {
+                let step = 1.0 / self.levels.max(1) as f64;
+                self.staleness = if hits < self.random_hit {
+                    (self.staleness + step).min(1.0)
+                } else {
+                    (self.staleness - step).max(0.0)
+                };
+                for (i, t) in self.tier.iter_mut().enumerate() {
+                    t.weight = WEIGHTS[i] + (STALE_WEIGHTS[i] - WEIGHTS[i]) * self.staleness;
+                }
             }
         }
         self.win_hits = 0;
@@ -603,9 +673,9 @@ impl ExpertCache {
     }
 
     /// Which slots an `adapt` would move, per pool: the hottest expert routed since the last adapt for the coldest
-    /// resident, as long as the newcomer beats it by the margin. `max_swaps` is the cap (`usize::MAX` for `all`,
-    /// i.e. every newcomer that clears the margin). Pure (no device, no model), so the rule is testable without a
-    /// card. Returns (expert index, slot) pairs.
+    /// resident, as long as the newcomer beats the resident's score times the eviction gate. `max_swaps` is the cap
+    /// (`usize::MAX` for `all`, i.e. every newcomer that clears the gate). Pure (no device, no model), so the rule
+    /// is testable without a card. Returns the (expert, slot) pairs and how many newcomers qualified.
     fn swap_plan(&self, max_swaps: usize) -> (Vec<(usize, usize)>, usize) {
         let n = self.n_expert;
         let mut plan = Vec::new();
@@ -626,10 +696,11 @@ impl ExpertCache {
             cold.sort_by(|&a, &b| self.score_at_idx(p, a).total_cmp(&self.score_at_idx(p, b)));
             // Every newcomer that beats a resident, hottest first; the cap keeps the hottest of them, and
             // the difference is the guardrail biting.
+            let harden = self.harden;
             let qual = hot
                 .iter()
                 .zip(&cold)
-                .take_while(|(h, slot)| self.score_at(**h) >= self.score_at_idx(p, **slot))
+                .take_while(|(h, slot)| self.score_at(**h) >= self.score_at_idx(p, **slot) * harden)
                 .count();
             wanted += qual;
             plan.extend(
@@ -822,6 +893,8 @@ mod tests {
             win_hits: 0,
             win_sel: 0,
             random_hit: 0.0,
+            max_hit: 0.0,
+            harden: 1.0,
             used: vec![false; layers * n],
             used_count: 0,
         };
@@ -832,6 +905,7 @@ mod tests {
             }
         }
         c.random_hit = c.resident_count() as f64 / c.total_experts().max(1) as f64;
+        c.max_hit = c.ceiling();
         c
     }
 
@@ -1409,5 +1483,49 @@ mod tests {
             c.tier_score(2, 0, 2) > c.tier_score(0, 0, 2),
             "what is left of it is the long tier"
         );
+    }
+
+    /// The gate is 1.0 at chance, softens to `HARDEN_MIN` as the rate falls to 0 and hardens to `HARDEN_MAX` as it
+    /// approaches the ceiling the cache could never pass.
+    #[test]
+    fn the_gate_is_one_at_chance_and_swings_both_ways() {
+        assert_eq!(harden_factor(0.25, 0.25, 1.0), 1.0, "at chance, no gate");
+        assert!((harden_factor(0.125, 0.25, 1.0) - 0.5).abs() < 1e-9, "half of chance, half the gate");
+        assert_eq!(harden_factor(0.0, 0.25, 1.0), HARDEN_MIN, "no hits at all, every newcomer wins");
+        assert!((harden_factor(0.625, 0.25, 1.0) - 1.25).abs() < 1e-9, "halfway from chance to the ceiling");
+        assert_eq!(harden_factor(1.0, 0.25, 1.0), HARDEN_MAX, "at the ceiling, the hardest gate");
+        assert_eq!(harden_factor(0.5, 0.25, 0.5), HARDEN_MAX, "chance and the ceiling coincide");
+        assert_eq!(harden_factor(0.0, 0.0, 0.0), 1.0, "nothing resident, nothing to defend");
+    }
+
+    /// A token routes `k` experts and at most `min(resident, k)` of them can be in VRAM: that, not 100%, is the top
+    /// of the gate's range when the pool holds fewer experts than one token needs.
+    #[test]
+    fn the_ceiling_is_only_the_residents_a_token_can_reach() {
+        let mut c = fake(2, 10, 2, None);
+        c.k = 4;
+        c.max_hit = c.ceiling();
+        assert!((c.max_hit() - 0.5).abs() < 1e-9, "2 resident, 4 routed: at most half the routings hit");
+        assert!((c.random_hit() - 0.2).abs() < 1e-9);
+        let full = fake(2, 4, 4, None);
+        assert_eq!((full.max_hit(), full.random_hit()), (1.0, 1.0), "every expert resident");
+    }
+
+    /// The gate works both ways: softened, it admits a newcomer the plain comparison refuses; hardened, it
+    /// defends a working set that is beating chance.
+    #[test]
+    fn the_gate_admits_a_newcomer_the_plain_comparison_would_refuse() {
+        let mut c = fake(1, 8, 4, None); // experts 0..3 resident in one pool
+        c.k = 4;
+        c.record(0, &[0, 1, 2, 3], 9); // every resident equally hot at the last token
+        c.record(0, &[7], 8); // a newcomer routed one token earlier: hotter than nothing, cooler than they are
+        assert!(c.score_at(7) < c.score_at_idx(0, 0), "the newcomer is the cooler one");
+        assert!(c.swap_plan(128).0.is_empty(), "at gate 1.0 the plain comparison refuses it");
+        c.harden = 0.9;
+        let (plan, wanted) = c.swap_plan(128);
+        assert_eq!((plan.len(), wanted), (1, 1), "a softened gate lets it in");
+        assert_eq!(plan[0], (7, 0), "for the coldest resident");
+        c.harden = 1.5;
+        assert!(c.swap_plan(128).0.is_empty(), "a hardened gate defends the working set");
     }
 }

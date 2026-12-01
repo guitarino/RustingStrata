@@ -361,7 +361,7 @@ impl Runner<'_> {
             total: sum(&|p| p.cache.as_ref().map_or(0, |c| c.total_experts())),
             bytes_per_token: sum(&|p| p.expert_bytes_per_token()),
             every: cached.iter().map(|p| p.cache.as_ref().map_or(0, |c| c.every())).filter(|&e| e > 0).min().unwrap_or(0),
-            stale: cached.iter().map(|p| p.cache.as_ref().map_or(0.0, |c| c.staleness())).fold(0.0, f64::max),
+            harden: if cached.is_empty() { 1.0 } else { cached.iter().fold(0.0, |a, p| a + p.cache.as_ref().map_or(0.0, |c| c.harden())) / cached.len() as f64 },
             cached: !cached.is_empty(),
             all_fast: cached.iter().all(|p| p.expert_fast_path()),
         })
@@ -369,6 +369,29 @@ impl Runner<'_> {
     /// The same counters, but only when an expert cache exists (the benchmark record's top-level `expert`).
     fn expert_summary(&self) -> Option<ExpertStats> {
         self.expert_stats().filter(|s| s.cached)
+    }
+    /// The status-line note for the expert cache: the hit rate over the adapt window against the control of the
+    /// same experts picked at random, the adapt interval and the eviction gate. Empty without a cache.
+    fn expert_note(&self) -> String {
+        let Runner::Gpu(g) = self else { return String::new() };
+        let mut e = term::Expert::default();
+        for p in g.parts() {
+            let Some(c) = p.cache.as_ref() else { continue };
+            let (h, s) = c.window();
+            e.hits += h;
+            e.sel += s;
+            e.random += c.random_hit() * s as f64;
+            e.harden += c.harden() * s as f64;
+            e.cap_hits += c.cap_hits;
+            if c.every() > 0 && (e.every == 0 || c.every() < e.every) {
+                e.every = c.every();
+            }
+        }
+        if e.sel > 0 {
+            e.random /= e.sel as f64;
+            e.harden /= e.sel as f64;
+        }
+        term::expert_note(e)
     }
     fn finish(&self) -> anyhow::Result<()> {
         if let Runner::Gpu(g) = self {
@@ -390,12 +413,9 @@ impl Runner<'_> {
                 };
                 say!("{kind} drafts accepted {}/{} ({:.1}%)", g.drafts.1, g.drafts.0, 100.0 * g.drafts.1 as f64 / g.drafts.0 as f64);
             }
-            say!("expert hit rate {:.1}% ({} misses), cache swaps {}{}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, st.misses, st.swaps,
-                // How often the placement is being updated, and how far the last measurement was below chance.
-                if let Some(e) = g.parts().filter_map(|p| p.cache.as_ref()).map(|c| c.every()).filter(|&e| e > 0).min() {
-                    let stale = g.parts().filter_map(|p| p.cache.as_ref()).fold(0.0f64, |a, c| a.max(c.staleness()));
-                    format!(", adapts every {} tokens{}", e, if stale > 0.0 { format!(", {:.0}% stale", 100.0 * stale) } else { String::new() })
-                } else { String::new() });
+            say!("cache hit rate {:.1}% (random: {:.1}%), {} swaps{}", 100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64, 100.0 * st.resident as f64 / st.total.max(1) as f64, st.swaps,
+                // The rate over the whole run, then the adapt interval and the gate the last measurement set.
+                if st.cached { format!(", adapt every {} toks, gate {:.2}x{}", st.every.max(1), st.harden, if st.cap_hits > 0 { format!(", cap hit {} times", st.cap_hits) } else { String::new() }) } else { String::new() });
             // Issue #34 R1: printed on every run, so a fully resident run reads as a measured 0 in the log instead of
             // an absent line. `tokens` counts the token forwards the worker could have been asked about.
             let tokens = sum(&|p| p.tokens);
@@ -953,9 +973,9 @@ struct ExpertStats {
     used: usize,
     resident: usize,
     total: usize,
-    /// Tokens between placement updates (the tightest over the parts) and how stale the placement is.
+    /// Tokens between placement updates (the tightest over the parts) and the eviction gate of the last measurement.
     every: usize,
-    stale: f64,
+    harden: f64,
     bytes_per_token: usize,
     /// At least one part has an expert cache.
     cached: bool,
@@ -1057,6 +1077,8 @@ fn bench_record(meta: &BenchMeta, results: &[BenchResult], expert: Option<&Exper
             "swaps": e.swaps,
             "cap_hits": e.cap_hits,
             "used_experts": e.used,
+            "adapt_every_tokens": e.every,
+            "gate": round1(e.harden),
             "resident": e.resident,
             "total": e.total,
             "bytes_per_token": e.bytes_per_token,
@@ -2077,29 +2099,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The reasoning is dim on a terminal; it starts in the prompt when the template opens the block itself.
                 let dim = term::out();
                 if dim && think_cap.is_some_and(|c| c.0) { print!("\x1b[2m"); }
-                let (h0, t0) = (r.expert_summary(), Instant::now());
+                let t0 = Instant::now();
                 let (out, _) = decode(&mut r, &tok, engine.mtp() > 0, &mut smp, logits, room(&engine, ids.len(), n), think_cap, &mut |t| {
                     if dim { print!("{}", t.replace("<think>", "\x1b[2m<think>").replace("</think>", "</think>\x1b[0m")); } else { print!("{t}"); }
                     std::io::stdout().flush()?;
                     Ok(false)
                 })?;
                 println!("{}", if dim { "\x1b[0m" } else { "" });
-                // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate
-                // against the control of the same resident experts chosen at random.
-                let hit = match (h0, r.expert_summary()) {
-                    (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses => term::expert_note(term::Expert {
-                        hits: b.hits - a.hits,
-                        misses: b.misses - a.misses,
-                        used: b.used,
-                        resident: b.resident,
-                        total: b.total,
-                        every: b.every,
-                        stale: b.stale,
-                        cap_hits: b.cap_hits,
-                    }),
-                    _ => String::new(),
-                };
-                say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
+                // One status line a reply: its decode speed and, with an expert cache, the hit rate over the
+                // adapt window next to the control of the same experts picked at random.
+                say!("decode: {:.1} tok/s, {} tok{}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len(), r.expert_note());
                 msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?)));
             }
             r.finish()?;
@@ -2444,7 +2453,7 @@ fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
         resident,
         total: 3 * layers * n_expert,
         every: 0,
-        stale: 0.0,
+        harden: 1.0,
         bytes_per_token: 0,
         cached: true,
         all_fast: false,
@@ -4503,9 +4512,6 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             // One line per chat request, and one when it finishes (see `log` above).
             say!("request: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
                 ids.len(), req.stream, req.tools.len());
-            // The request's own expert hit rate, from the cache counters before and after it.
-            let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
-            let h0 = hits(r);
             let mut smp = e.sampler();
             smp.temp = req.temperature.unwrap_or(smp.temp);
             smp.top_k = req.top_k.unwrap_or(smp.top_k);
@@ -4610,22 +4616,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if busy { st.busy -= 1; }
                 gpu_stats(r, &mut st);
             }
-            let experts = match (h0, hits(r)) {
-                (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => {
-                    let s = r.expert_summary().expect("an expert cache has counters");
-                    term::expert_note(term::Expert {
-                        hits: h1 - h0,
-                        misses: m1 - m0,
-                        used: s.used,
-                        resident: s.resident,
-                        total: s.total,
-                        every: s.every,
-                        stale: s.stale,
-                        cap_hits: s.cap_hits,
-                    })
-                }
-                _ => String::new(),
-            };
+            let experts = r.expert_note();
             let decoded = t1.elapsed();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
@@ -5102,7 +5093,7 @@ mod bench_tests {
     #[test]
     fn bench_record_expert_object_uses_the_printed_numbers() {
         let stats = ExpertStats {
-            hits: 1024, misses: 0, swaps: 3, cap_hits: 0, used: 10240, resident: 10240, total: 10240, every: 4, stale: 0.0,
+            hits: 1024, misses: 0, swaps: 3, cap_hits: 0, used: 10240, resident: 10240, total: 10240, every: 4, harden: 1.0,
             bytes_per_token: 329_006_694, cached: true, all_fast: true,
         };
         let mut r = result(512, Stat { mean: 2135.7, min: 2129.6, max: 2144.9 }, Stat { mean: 129.5, min: 128.9, max: 129.8 });

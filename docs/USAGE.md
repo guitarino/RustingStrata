@@ -429,14 +429,17 @@ An expert's place in the pool comes from three memories of the tokens that route
 20, 450 and 5000 tokens and weighted 0.40, 0.45 and 0.15. Each memory is divided by what an expert routed every token
 would reach in it, so a score is a routings-per-token estimate: an expert routed every token scores 1.0, one routed
 half the tokens 0.5, and the 5000-token tier never outweighs the recent ones no matter how long the run is.
-The placement is checked against a control: the experts that fit in VRAM, picked at random, would hit
-`resident / total` of the routings. When the measured hit rate drops below chance, the medium memory is holding the
-wrong experts, so the weights lean on the short one (0.40 to 0.60, the 450-token tier giving up 0.45 to 0.25, the
-5000-token one left alone) and both the adapt interval and the swap cap halve together, so the uploads per token stay
-the same while the rounds get smaller and more timely. Beating chance again walks both back. The live `decode:` line
-of `serve`, the line each request prints and the reply line of a chat all carry the measurement: the hit rate next to
-the control, the distinct experts used, the interval the placement is being updated at, and when they bite, how stale
-the placement is and how many times the swap cap refused a swap. `STRATA_ADAPT_EVERY` (default 4) is the interval
+The placement is measured against two numbers: the control, the rate the same resident experts picked at random
+would get (`resident / total`), and the ceiling, the most a pool of that size could ever hit (`min(resident, k) / k`,
+since a token routes `k` experts and at most that many of them are in VRAM). Between them two things move.
+The coldest resident's score is multiplied by an eviction gate: `hit rate / chance`, down to 0 when nothing hits,
+so a newcomer only needs a fraction of the resident's score to take its slot; and from chance up to the ceiling it
+hardens to 1.5, which makes a resident scoring 2/3 or more unmovable. Below chance the weights also lean on the
+short memory (0.40 to 0.60, the 450-token tier giving up 0.45 to 0.25, the 5000-token one left alone) and both the
+adapt interval and the swap cap halve together, so the uploads per token stay the same while the rounds get smaller
+and more timely. Beating chance again walks all of it back. The live `decode:` line of `serve`, the line each
+request prints and the reply line of a chat carry the measurement: `cache hit rate 43.0% (random: 28.3%), adapt
+every 4 toks, gate 1.12x`, plus `cap hit N times` when the swap cap refused a swap. `STRATA_ADAPT_EVERY` (default 4) is the interval
 at rest, `STRATA_ADAPT_SWAPS` (default 128) the cap per round; `STRATA_ADAPT_SWAPS=all` puts no cap on a swap round,
 every expert that beats a resident, the way `STRATA_KV_HOST=all` covers every block. The prompt's own heat is not
 forgotten by fiat, it fades with the tiers.

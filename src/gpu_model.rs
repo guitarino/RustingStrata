@@ -3832,7 +3832,13 @@ impl<'a> GpuModel<'a> {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
-                if fast { self.hits += k * nt; continue; }
+                if fast {
+                    self.hits += k * nt;
+                    // The window still fills, so the status line reads 100% against a 100% control rather than
+                    // saying nothing.
+                    cache.note_window(k * nt, k * nt);
+                    continue;
+                }
                 let r = w.routing(il);
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
                 let (hits, misses) = tally(&r);
@@ -3849,20 +3855,19 @@ impl<'a> GpuModel<'a> {
                 cache.adapt(self.m, &*self.gpu, cache.swaps())?;
             }
         }
-        // Publish this part's counters so the live `decode:` line can show them (see `term::expert_line`).
+        // Publish this part's adapt window so the live `decode:` line can show it (see `term::expert_line`).
         if let Some(cache) = self.cache.as_ref() {
+            let (hits, sel) = cache.window();
             crate::term::note_experts(
                 self.first,
                 crate::term::Expert {
-                    hits: self.hits,
-                    misses: self.misses,
-                    used: cache.experts_used(),
-                    resident: cache.resident_count(),
-                    total: cache.total_experts(),
+                    hits,
+                    sel,
+                    random: cache.random_hit(),
                     // The fully resident fast path never adapts, so it reports no interval rather than one it
                     // would have used.
                     every: if fast { 0 } else { cache.every() },
-                    stale: cache.staleness(),
+                    harden: cache.harden(),
                     cap_hits: cache.cap_hits,
                 },
             );

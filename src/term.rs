@@ -102,25 +102,23 @@ pub fn prefilled(n: usize) {
 /// Counts `n` reply tokens.
 pub fn decoded(n: usize) { DECODED.fetch_add(n, Relaxed); }
 
-/// One expert cache's counters, as the engine last measured them: the routings it hit and missed since the load,
-/// the distinct experts it has routed, the experts resident and the experts there are, the tokens between adapts,
-/// how far below a random pick the placement is (0..1) and how many times the swap cap bit.
+/// One expert cache's control numbers, as the engine last measured them: the hits and the routings since the
+/// last adapt, the rate the same resident experts picked at random would get, the tokens between adapts, the
+/// eviction gate and the times the swap cap bit.
 #[derive(Default, Clone, Copy)]
 pub struct Expert {
     pub hits: usize,
-    pub misses: usize,
-    pub used: usize,
-    pub resident: usize,
-    pub total: usize,
+    pub sel: usize,
+    pub random: f64,
     pub every: usize,
-    pub stale: f64,
+    pub harden: f64,
     pub cap_hits: usize,
 }
 
 /// One entry per part of the model with an expert cache, keyed by the part's first layer.
 static EXPERTS: Mutex<Vec<(usize, Expert)>> = Mutex::new(Vec::new());
 
-/// Publish one part's cumulative counters for the live speed line.
+/// Publish one part's window for the live speed line.
 pub fn note_experts(key: usize, e: Expert) {
     let mut v = EXPERTS.lock().unwrap_or_else(|e| e.into_inner());
     match v.iter_mut().find(|(k, _)| *k == key) {
@@ -129,39 +127,41 @@ pub fn note_experts(key: usize, e: Expert) {
     }
 }
 
-/// The expert note appended to a decode line: the hit rate against the control of the same resident experts
-/// picked at random, the working set, and how often the placement is being updated. Empty with no expert cache.
+/// The expert note appended to a decode line: the hit rate over the adapt window against the control of the same
+/// experts picked at random, the adapt interval, and the eviction gate when it is not 1. Empty with no cache.
 pub fn expert_note(e: Expert) -> String {
-    if e.total == 0 || e.hits + e.misses == 0 {
+    if e.sel == 0 {
         return String::new();
     }
-    let rate = 100.0 * e.hits as f64 / (e.hits + e.misses) as f64;
-    let random = 100.0 * e.resident as f64 / e.total as f64;
-    let cadence = if e.every == 1 { "token".to_string() } else { format!("{} tokens", e.every) };
-    let mut s = format!(
-        ", expert hit rate {rate:.1}%, where the same experts picked at random would hit {random:.1}% ({} of {} experts used), adapts every {cadence}",
-        e.used, e.total
-    );
-    if e.stale > 0.0 { s.push_str(&format!(", {:.0}% stale", 100.0 * e.stale)); }
-    if e.cap_hits > 0 { s.push_str(&format!(", swap cap hit {} times", e.cap_hits)); }
+    let rate = 100.0 * e.hits as f64 / e.sel as f64;
+    let every = if e.every == 1 { "1 tok".to_string() } else { format!("{} toks", e.every) };
+    let mut s = format!(", cache hit rate {rate:.1}% (random: {:.1}%), adapt every {every}", 100.0 * e.random);
+    if (e.harden - 1.0).abs() > 1e-6 {
+        s.push_str(&format!(", gate {:.2}x", e.harden));
+    }
+    if e.cap_hits > 0 {
+        s.push_str(&format!(", cap hit {} times", e.cap_hits));
+    }
     s
 }
 
-/// The live line's expert note: all parts of the model summed, with the tightest adapt interval.
+/// The live line's note: the parts summed, the tightest interval, the gate averaged over the routings.
 fn expert_line() -> String {
     let v = EXPERTS.lock().unwrap_or_else(|e| e.into_inner());
     let mut e = Expert::default();
     for (_, x) in v.iter() {
         e.hits += x.hits;
-        e.misses += x.misses;
-        e.used += x.used;
-        e.resident += x.resident;
-        e.total += x.total;
+        e.sel += x.sel;
+        e.random += x.random * x.sel as f64;
+        e.harden += x.harden * x.sel as f64;
         e.cap_hits += x.cap_hits;
-        e.stale = e.stale.max(x.stale);
-        if x.every > 0 {
-            e.every = if e.every == 0 { x.every } else { e.every.min(x.every) };
+        if x.every > 0 && (e.every == 0 || x.every < e.every) {
+            e.every = x.every;
         }
+    }
+    if e.sel > 0 {
+        e.random /= e.sel as f64;
+        e.harden /= e.sel as f64;
     }
     expert_note(e)
 }
@@ -269,26 +269,23 @@ mod tests {
     /// The live decode line compares the placement with the same resident experts picked at random, and says
     /// nothing about staleness or the swap cap when neither bites.
     #[test]
-    fn the_expert_line_measures_the_placement_against_chance() {
+    fn the_expert_note_measures_the_window_against_chance() {
         note_experts(
             0,
-            Expert { hits: 43, misses: 57, used: 212, resident: 256, total: 1024, every: 4, stale: 0.0, cap_hits: 0 },
+            Expert { hits: 43, sel: 100, random: 0.25, every: 4, harden: 1.0, cap_hits: 0 },
         );
         let l = expert_line();
-        assert!(l.starts_with(", expert hit rate 43.0%"), "{l}");
-        assert!(l.contains("picked at random would hit 25.0%"), "{l}");
-        assert!(l.contains("212 of 1024 experts used"), "{l}");
-        assert!(l.contains("adapts every 4 tokens"), "{l}");
-        assert!(!l.contains("stale") && !l.contains("cap"), "nothing bites, nothing is reported: {l}");
-        // A second part: the line sums the parts and takes the tightest interval.
+        assert_eq!(l, ", cache hit rate 43.0% (random: 25.0%), adapt every 4 toks", "{l}");
+        // A second part, adapting every token with a hardened gate and a bitten cap: the parts are summed, the
+        // interval is the tightest and the gate is averaged over the routings.
         note_experts(
             12,
-            Expert { hits: 10, misses: 10, used: 400, resident: 128, total: 512, every: 1, stale: 1.0, cap_hits: 3 },
+            Expert { hits: 20, sel: 100, random: 0.1, every: 1, harden: 1.4, cap_hits: 3 },
         );
         let l = expert_line();
-        assert!(l.contains("expert hit rate 44.2%"), "{l}");
-        assert!(l.contains("612 of 1536 experts used"), "{l}");
-        assert!(l.contains("adapts every token, 100% stale, swap cap hit 3 times"), "{l}");
+        assert_eq!(l, ", cache hit rate 31.5% (random: 17.5%), adapt every 1 tok, gate 1.20x, cap hit 3 times", "{l}");
         assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true, &l).unwrap(), format!("decode: 15.0 tok/s, 40 tok{l}"));
+        note_experts(24, Expert::default());
+        assert_eq!(expert_line(), l, "an empty window adds nothing");
     }
 }
