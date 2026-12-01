@@ -360,6 +360,8 @@ impl Runner<'_> {
             resident: sum(&|p| p.cache.as_ref().map_or(0, |c| c.resident_count())),
             total: sum(&|p| p.cache.as_ref().map_or(0, |c| c.total_experts())),
             bytes_per_token: sum(&|p| p.expert_bytes_per_token()),
+            every: cached.iter().map(|p| p.cache.as_ref().map_or(0, |c| c.every())).filter(|&e| e > 0).min().unwrap_or(0),
+            stale: cached.iter().map(|p| p.cache.as_ref().map_or(0.0, |c| c.staleness())).fold(0.0, f64::max),
             cached: !cached.is_empty(),
             all_fast: cached.iter().all(|p| p.expert_fast_path()),
         })
@@ -951,6 +953,9 @@ struct ExpertStats {
     used: usize,
     resident: usize,
     total: usize,
+    /// Tokens between placement updates (the tightest over the parts) and how stale the placement is.
+    every: usize,
+    stale: f64,
     bytes_per_token: usize,
     /// At least one part has an expert cache.
     cached: bool,
@@ -2082,14 +2087,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // One status line a reply: its decode speed and, with an expert cache, its own expert hit rate
                 // against the control of the same resident experts chosen at random.
                 let hit = match (h0, r.expert_summary()) {
-                    (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses => {
-                        let rate = 100.0 * (b.hits - a.hits) as f64 / (b.hits + b.misses - a.hits - a.misses) as f64;
-                        let random = 100.0 * b.resident as f64 / b.total.max(1) as f64;
-                        format!(
-                            ", expert hit rate {rate:.1}%, where the same experts picked at random would hit {random:.1}% ({} of {} experts used)",
-                            b.used, b.total
-                        )
-                    }
+                    (Some(a), Some(b)) if b.hits + b.misses > a.hits + a.misses => term::expert_note(term::Expert {
+                        hits: b.hits - a.hits,
+                        misses: b.misses - a.misses,
+                        used: b.used,
+                        resident: b.resident,
+                        total: b.total,
+                        every: b.every,
+                        stale: b.stale,
+                        cap_hits: b.cap_hits,
+                    }),
                     _ => String::new(),
                 };
                 say!("decode: {:.1} tok/s, {} tok{hit}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len());
@@ -2436,6 +2443,8 @@ fn big_expert_stats(layers: usize, n_expert: usize) -> Option<ExpertStats> {
         used: 0,
         resident,
         total: 3 * layers * n_expert,
+        every: 0,
+        stale: 0.0,
         bytes_per_token: 0,
         cached: true,
         all_fast: false,
@@ -4602,7 +4611,19 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 gpu_stats(r, &mut st);
             }
             let experts = match (h0, hits(r)) {
-                (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => format!(", expert hit rate {:.1}%", 100.0 * (h1 - h0) as f64 / (h1 + m1 - h0 - m0) as f64),
+                (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => {
+                    let s = r.expert_summary().expect("an expert cache has counters");
+                    term::expert_note(term::Expert {
+                        hits: h1 - h0,
+                        misses: m1 - m0,
+                        used: s.used,
+                        resident: s.resident,
+                        total: s.total,
+                        every: s.every,
+                        stale: s.stale,
+                        cap_hits: s.cap_hits,
+                    })
+                }
                 _ => String::new(),
             };
             let decoded = t1.elapsed();
@@ -5081,7 +5102,7 @@ mod bench_tests {
     #[test]
     fn bench_record_expert_object_uses_the_printed_numbers() {
         let stats = ExpertStats {
-            hits: 1024, misses: 0, swaps: 3, cap_hits: 0, used: 10240, resident: 10240, total: 10240,
+            hits: 1024, misses: 0, swaps: 3, cap_hits: 0, used: 10240, resident: 10240, total: 10240, every: 4, stale: 0.0,
             bytes_per_token: 329_006_694, cached: true, all_fast: true,
         };
         let mut r = result(512, Stat { mean: 2135.7, min: 2129.6, max: 2144.9 }, Stat { mean: 129.5, min: 128.9, max: 129.8 });

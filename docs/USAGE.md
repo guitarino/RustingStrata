@@ -433,8 +433,10 @@ The placement is checked against a control: the experts that fit in VRAM, picked
 `resident / total` of the routings. When the measured hit rate drops below chance, the medium memory is holding the
 wrong experts, so the weights lean on the short one (0.40 to 0.60, the 450-token tier giving up 0.45 to 0.25, the
 5000-token one left alone) and both the adapt interval and the swap cap halve together, so the uploads per token stay
-the same while the rounds get smaller and more timely. Beating chance again walks both back. Every reply prints its
-hit rate next to that control, and how many distinct experts it used. `STRATA_ADAPT_EVERY` (default 4) is the interval
+the same while the rounds get smaller and more timely. Beating chance again walks both back. The live `decode:` line
+of `serve`, the line each request prints and the reply line of a chat all carry the measurement: the hit rate next to
+the control, the distinct experts used, the interval the placement is being updated at, and when they bite, how stale
+the placement is and how many times the swap cap refused a swap. `STRATA_ADAPT_EVERY` (default 4) is the interval
 at rest, `STRATA_ADAPT_SWAPS` (default 128) the cap per round; `STRATA_ADAPT_SWAPS=all` puts no cap on a swap round,
 every expert that beats a resident, the way `STRATA_KV_HOST=all` covers every block. The prompt's own heat is not
 forgotten by fiat, it fades with the tiers.

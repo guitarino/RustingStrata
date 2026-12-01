@@ -102,6 +102,70 @@ pub fn prefilled(n: usize) {
 /// Counts `n` reply tokens.
 pub fn decoded(n: usize) { DECODED.fetch_add(n, Relaxed); }
 
+/// One expert cache's counters, as the engine last measured them: the routings it hit and missed since the load,
+/// the distinct experts it has routed, the experts resident and the experts there are, the tokens between adapts,
+/// how far below a random pick the placement is (0..1) and how many times the swap cap bit.
+#[derive(Default, Clone, Copy)]
+pub struct Expert {
+    pub hits: usize,
+    pub misses: usize,
+    pub used: usize,
+    pub resident: usize,
+    pub total: usize,
+    pub every: usize,
+    pub stale: f64,
+    pub cap_hits: usize,
+}
+
+/// One entry per part of the model with an expert cache, keyed by the part's first layer.
+static EXPERTS: Mutex<Vec<(usize, Expert)>> = Mutex::new(Vec::new());
+
+/// Publish one part's cumulative counters for the live speed line.
+pub fn note_experts(key: usize, e: Expert) {
+    let mut v = EXPERTS.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|(k, _)| *k == key) {
+        Some(s) => s.1 = e,
+        None => v.push((key, e)),
+    }
+}
+
+/// The expert note appended to a decode line: the hit rate against the control of the same resident experts
+/// picked at random, the working set, and how often the placement is being updated. Empty with no expert cache.
+pub fn expert_note(e: Expert) -> String {
+    if e.total == 0 || e.hits + e.misses == 0 {
+        return String::new();
+    }
+    let rate = 100.0 * e.hits as f64 / (e.hits + e.misses) as f64;
+    let random = 100.0 * e.resident as f64 / e.total as f64;
+    let cadence = if e.every == 1 { "token".to_string() } else { format!("{} tokens", e.every) };
+    let mut s = format!(
+        ", expert hit rate {rate:.1}%, where the same experts picked at random would hit {random:.1}% ({} of {} experts used), adapts every {cadence}",
+        e.used, e.total
+    );
+    if e.stale > 0.0 { s.push_str(&format!(", {:.0}% stale", 100.0 * e.stale)); }
+    if e.cap_hits > 0 { s.push_str(&format!(", swap cap hit {} times", e.cap_hits)); }
+    s
+}
+
+/// The live line's expert note: all parts of the model summed, with the tightest adapt interval.
+fn expert_line() -> String {
+    let v = EXPERTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e = Expert::default();
+    for (_, x) in v.iter() {
+        e.hits += x.hits;
+        e.misses += x.misses;
+        e.used += x.used;
+        e.resident += x.resident;
+        e.total += x.total;
+        e.cap_hits += x.cap_hits;
+        e.stale = e.stale.max(x.stale);
+        if x.every > 0 {
+            e.every = if e.every == 0 { x.every } else { e.every.min(x.every) };
+        }
+    }
+    expert_note(e)
+}
+
 /// Turns on the speed line: every 2 s while a [`Live`] is held, one status line with the prefill speed (prompt
 /// tokens so far over the time they took), or the decode speed over the last 2 s when `decode` (serve; the chat
 /// prints its reply on the terminal, so it shows only the prefill). Nothing is printed while idle.
@@ -115,7 +179,7 @@ pub fn live(decode: bool) {
             let (p, d, now) = (PREFILLED.load(Relaxed), DECODED.load(Relaxed), Instant::now());
             let run = RUN.lock().unwrap_or_else(|e| e.into_inner()).1;
             if let Some((t0, p0, d0, tp)) = run {
-                if let Some(l) = speed_line(p - p0, d - d0, p - last_p.max(p0), d - last_d.max(d0), (tp - t0).as_secs_f64(), (now - at).as_secs_f64(), LIVE_DECODE.load(Relaxed)) {
+                if let Some(l) = speed_line(p - p0, d - d0, p - last_p.max(p0), d - last_d.max(d0), (tp - t0).as_secs_f64(), (now - at).as_secs_f64(), LIVE_DECODE.load(Relaxed), &expert_line()) {
                     crate::say!("{l}");
                 }
             }
@@ -125,10 +189,11 @@ pub fn live(decode: bool) {
 }
 
 /// The speed line from the tokens of this run (`dp`, `dd`), those since the last line (`np`, `nd`), the seconds the
-/// prompt tokens took and the seconds since the last line. None when nothing ran.
-fn speed_line(dp: usize, dd: usize, np: usize, nd: usize, prefill_s: f64, window_s: f64, decode: bool) -> Option<String> {
+/// prompt tokens took, the seconds since the last line and the expert-cache note of [`expert_line`]. None when
+/// nothing ran.
+fn speed_line(dp: usize, dd: usize, np: usize, nd: usize, prefill_s: f64, window_s: f64, decode: bool, expert: &str) -> Option<String> {
     if dd > 0 {
-        return (decode && nd > 0).then(|| format!("decode: {:.1} tok/s, {dd} tok", nd as f64 / window_s.max(1e-9)));
+        return (decode && nd > 0).then(|| format!("decode: {:.1} tok/s, {dd} tok{expert}", nd as f64 / window_s.max(1e-9)));
     }
     (np > 0).then(|| format!("prefill: {:.1} tok/s, {dp} tok", dp as f64 / prefill_s.max(1e-9)))
 }
@@ -193,11 +258,37 @@ mod tests {
     fn clock_and_speed_lines() {
         let c = clock();
         assert!(c.len() == 10 && c.starts_with('[') && c.ends_with(']') && c.as_bytes()[3] == b':', "{c}");
-        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0, true), None);
-        assert_eq!(speed_line(1000, 0, 500, 0, 4.0, 2.0, true).as_deref(), Some("prefill: 250.0 tok/s, 1000 tok"));
+        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0, true, ""), None);
+        assert_eq!(speed_line(1000, 0, 500, 0, 4.0, 2.0, true, "").as_deref(), Some("prefill: 250.0 tok/s, 1000 tok"));
         // A prompt chunk still running: no new prompt tokens, no line.
-        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0, true), None);
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true).as_deref(), Some("decode: 15.0 tok/s, 40 tok"));
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false), None);
+        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0, true, ""), None);
+        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true, "").as_deref(), Some("decode: 15.0 tok/s, 40 tok"));
+        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false, ""), None);
+    }
+
+    /// The live decode line compares the placement with the same resident experts picked at random, and says
+    /// nothing about staleness or the swap cap when neither bites.
+    #[test]
+    fn the_expert_line_measures_the_placement_against_chance() {
+        note_experts(
+            0,
+            Expert { hits: 43, misses: 57, used: 212, resident: 256, total: 1024, every: 4, stale: 0.0, cap_hits: 0 },
+        );
+        let l = expert_line();
+        assert!(l.starts_with(", expert hit rate 43.0%"), "{l}");
+        assert!(l.contains("picked at random would hit 25.0%"), "{l}");
+        assert!(l.contains("212 of 1024 experts used"), "{l}");
+        assert!(l.contains("adapts every 4 tokens"), "{l}");
+        assert!(!l.contains("stale") && !l.contains("cap"), "nothing bites, nothing is reported: {l}");
+        // A second part: the line sums the parts and takes the tightest interval.
+        note_experts(
+            12,
+            Expert { hits: 10, misses: 10, used: 400, resident: 128, total: 512, every: 1, stale: 1.0, cap_hits: 3 },
+        );
+        let l = expert_line();
+        assert!(l.contains("expert hit rate 44.2%"), "{l}");
+        assert!(l.contains("612 of 1536 experts used"), "{l}");
+        assert!(l.contains("adapts every token, 100% stale, swap cap hit 3 times"), "{l}");
+        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true, &l).unwrap(), format!("decode: 15.0 tok/s, 40 tok{l}"));
     }
 }
