@@ -42,8 +42,8 @@ const WEIGHTS: [f64; 3] = [0.40, 0.45, 0.15];
 const STALE_WEIGHTS: [f64; 3] = [0.60, 0.30, 0.10];
 
 // From 0 to 1, where 0 is the random hit and 1 is a maximum hit
-const DESIRED_HIT_FACTOR: f64 = 0.30;
-const SOFTEN_POWER: f64 = 2.5;
+const DESIRED_HIT_FACTOR: f64 = 0.25;
+const SOFTEN_POWER: f64 = 2.0;
 
 /// The bounds of the eviction gate, see [`harden_factor`].
 const HARDEN_MAX: f64 = 1.5;
