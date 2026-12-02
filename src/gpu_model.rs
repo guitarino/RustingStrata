@@ -3855,23 +3855,6 @@ impl<'a> GpuModel<'a> {
                 cache.adapt(self.m, &*self.gpu, cache.swaps())?;
             }
         }
-        // Publish this part's adapt window so the live `decode:` line can show it (see `term::expert_line`).
-        if let Some(cache) = self.cache.as_ref() {
-            let (hits, sel) = cache.window();
-            crate::term::note_experts(
-                self.first,
-                crate::term::Expert {
-                    hits,
-                    sel,
-                    random: cache.random_hit(),
-                    // The fully resident fast path never adapts, so it reports no interval rather than one it
-                    // would have used.
-                    every: if fast { 0 } else { cache.every() },
-                    harden: cache.harden(),
-                    cap_hits: cache.cap_hits,
-                },
-            );
-        }
         Ok(())
     }
 }

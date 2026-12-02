@@ -370,29 +370,6 @@ impl Runner<'_> {
     fn expert_summary(&self) -> Option<ExpertStats> {
         self.expert_stats().filter(|s| s.cached)
     }
-    /// The status-line note for the expert cache: the hit rate over the adapt window against the control of the
-    /// same experts picked at random, the adapt interval and the eviction gate. Empty without a cache.
-    fn expert_note(&self) -> String {
-        let Runner::Gpu(g) = self else { return String::new() };
-        let mut e = term::Expert::default();
-        for p in g.parts() {
-            let Some(c) = p.cache.as_ref() else { continue };
-            let (h, s) = c.window();
-            e.hits += h;
-            e.sel += s;
-            e.random += c.random_hit() * s as f64;
-            e.harden += c.harden() * s as f64;
-            e.cap_hits += c.cap_hits;
-            if c.every() > 0 && (e.every == 0 || c.every() < e.every) {
-                e.every = c.every();
-            }
-        }
-        if e.sel > 0 {
-            e.random /= e.sel as f64;
-            e.harden /= e.sel as f64;
-        }
-        term::expert_note(e)
-    }
     fn finish(&self) -> anyhow::Result<()> {
         if let Runner::Gpu(g) = self {
             let sum = |f: &dyn Fn(&GpuModel) -> usize| g.parts().map(f).sum::<usize>();
@@ -2108,7 +2085,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("{}", if dim { "\x1b[0m" } else { "" });
                 // One status line a reply: its decode speed and, with an expert cache, the hit rate over the
                 // adapt window next to the control of the same experts picked at random.
-                say!("decode: {:.1} tok/s, {} tok{}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len(), r.expert_note());
+                say!("decode: {:.1} tok/s, {} tok{}", out.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9), out.len(), "");
                 msgs.push(Msg::new("assistant", &answer(&tok.decode(&out)?)));
             }
             r.finish()?;
@@ -4616,7 +4593,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if busy { st.busy -= 1; }
                 gpu_stats(r, &mut st);
             }
-            let experts = r.expert_note();
+            let experts = "";
             let decoded = t1.elapsed();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,

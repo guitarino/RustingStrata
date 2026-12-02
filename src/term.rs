@@ -102,70 +102,6 @@ pub fn prefilled(n: usize) {
 /// Counts `n` reply tokens.
 pub fn decoded(n: usize) { DECODED.fetch_add(n, Relaxed); }
 
-/// One expert cache's control numbers, as the engine last measured them: the hits and the routings since the
-/// last adapt, the rate the same resident experts picked at random would get, the tokens between adapts, the
-/// eviction gate and the times the swap cap bit.
-#[derive(Default, Clone, Copy)]
-pub struct Expert {
-    pub hits: usize,
-    pub sel: usize,
-    pub random: f64,
-    pub every: usize,
-    pub harden: f64,
-    pub cap_hits: usize,
-}
-
-/// One entry per part of the model with an expert cache, keyed by the part's first layer.
-static EXPERTS: Mutex<Vec<(usize, Expert)>> = Mutex::new(Vec::new());
-
-/// Publish one part's window for the live speed line.
-pub fn note_experts(key: usize, e: Expert) {
-    let mut v = EXPERTS.lock().unwrap_or_else(|e| e.into_inner());
-    match v.iter_mut().find(|(k, _)| *k == key) {
-        Some(s) => s.1 = e,
-        None => v.push((key, e)),
-    }
-}
-
-/// The expert note appended to a decode line: the hit rate over the adapt window against the control of the same
-/// experts picked at random, the adapt interval, and the eviction gate when it is not 1. Empty with no cache.
-pub fn expert_note(e: Expert) -> String {
-    if e.sel == 0 {
-        return String::new();
-    }
-    let rate = 100.0 * e.hits as f64 / e.sel as f64;
-    let every = if e.every == 1 { "1 tok".to_string() } else { format!("{} toks", e.every) };
-    let mut s = format!(", cache hit rate {rate:.1}% (random: {:.1}%), adapt every {every}", 100.0 * e.random);
-    if (e.harden - 1.0).abs() > 1e-6 {
-        s.push_str(&format!(", gate {:.2}x", e.harden));
-    }
-    if e.cap_hits > 0 {
-        s.push_str(&format!(", cap hit {} times", e.cap_hits));
-    }
-    s
-}
-
-/// The live line's note: the parts summed, the tightest interval, the gate averaged over the routings.
-fn expert_line() -> String {
-    let v = EXPERTS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut e = Expert::default();
-    for (_, x) in v.iter() {
-        e.hits += x.hits;
-        e.sel += x.sel;
-        e.random += x.random * x.sel as f64;
-        e.harden += x.harden * x.sel as f64;
-        e.cap_hits += x.cap_hits;
-        if x.every > 0 && (e.every == 0 || x.every < e.every) {
-            e.every = x.every;
-        }
-    }
-    if e.sel > 0 {
-        e.random /= e.sel as f64;
-        e.harden /= e.sel as f64;
-    }
-    expert_note(e)
-}
-
 /// Turns on the speed line: every 2 s while a [`Live`] is held, one status line with the prefill speed (prompt
 /// tokens so far over the time they took), or the decode speed over the last 2 s when `decode` (serve; the chat
 /// prints its reply on the terminal, so it shows only the prefill). Nothing is printed while idle.
@@ -179,7 +115,7 @@ pub fn live(decode: bool) {
             let (p, d, now) = (PREFILLED.load(Relaxed), DECODED.load(Relaxed), Instant::now());
             let run = RUN.lock().unwrap_or_else(|e| e.into_inner()).1;
             if let Some((t0, p0, d0, tp)) = run {
-                if let Some(l) = speed_line(p - p0, d - d0, p - last_p.max(p0), d - last_d.max(d0), (tp - t0).as_secs_f64(), (now - at).as_secs_f64(), LIVE_DECODE.load(Relaxed), &expert_line()) {
+                if let Some(l) = speed_line(p - p0, d - d0, p - last_p.max(p0), d - last_d.max(d0), (tp - t0).as_secs_f64(), (now - at).as_secs_f64(), LIVE_DECODE.load(Relaxed), "") {
                     crate::say!("{l}");
                 }
             }
@@ -264,28 +200,5 @@ mod tests {
         assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0, true, ""), None);
         assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true, "").as_deref(), Some("decode: 15.0 tok/s, 40 tok"));
         assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false, ""), None);
-    }
-
-    /// The live decode line compares the placement with the same resident experts picked at random, and says
-    /// nothing about staleness or the swap cap when neither bites.
-    #[test]
-    fn the_expert_note_measures_the_window_against_chance() {
-        note_experts(
-            0,
-            Expert { hits: 43, sel: 100, random: 0.25, every: 4, harden: 1.0, cap_hits: 0 },
-        );
-        let l = expert_line();
-        assert_eq!(l, ", cache hit rate 43.0% (random: 25.0%), adapt every 4 toks", "{l}");
-        // A second part, adapting every token with a hardened gate and a bitten cap: the parts are summed, the
-        // interval is the tightest and the gate is averaged over the routings.
-        note_experts(
-            12,
-            Expert { hits: 20, sel: 100, random: 0.1, every: 1, harden: 1.4, cap_hits: 3 },
-        );
-        let l = expert_line();
-        assert_eq!(l, ", cache hit rate 31.5% (random: 17.5%), adapt every 1 tok, gate 1.20x, cap hit 3 times", "{l}");
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true, &l).unwrap(), format!("decode: 15.0 tok/s, 40 tok{l}"));
-        note_experts(24, Expert::default());
-        assert_eq!(expert_line(), l, "an empty window adds nothing");
     }
 }
