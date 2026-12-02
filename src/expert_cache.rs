@@ -602,6 +602,9 @@ impl ExpertCache {
                     t.weight = WEIGHTS[i] + (STALE_WEIGHTS[i] - WEIGHTS[i]) * self.staleness;
                 }
             }
+            if self.harden < 1.0 {
+                crate::say!("adjust; harden: {:.3}, hits: {:.3}/{:.3}, staleness: {:.3}", self.harden*100.0,hits*100.0,self.min_desired_hit*100.0, self.staleness*100.0);
+            }
         }
         self.win_hits = 0;
         self.win_sel = 0;
