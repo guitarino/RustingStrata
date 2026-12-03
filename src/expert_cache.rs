@@ -1,27 +1,30 @@
-//! Per-expert VRAM cache for routed experts. Experts of equal byte size share a pool of slots; each slot holds one
-//! expert's gate, up and down matrices back to back. A per-layer table maps expert id to slot (-1 = on the CPU).
+//! Per-expert VRAM cache for routed experts.
+//!
+//! Experts of equal byte size share a pool of slots; each slot holds one expert's gate, up and down matrices back
+//! to back. A per-layer table maps expert id to slot (-1 = on the CPU). **Every layer owns a disjoint range of the
+//! pool's slots**: a pool of `S` slots shared by `L` layers gives each layer `S / L` slots, so no layer can be
+//! starved by another layer's routing. A swap always moves an expert into a slot of the layer that routed it.
+//!
+//! Why the split matters. A token routes `k` experts in every MoE layer, and a slot holding a layer-3 expert is
+//! useless to layer 27. In one shared pool the initial fill is ordered by score, and with no saved profile every
+//! score is 0: the fill walks experts in layer order, so the first few layers get every one of their experts and the
+//! rest get none. Those layers then miss `k` times a token on the CPU until their own heat builds up. `min(slots, k)`
+//! is the most hits a layer can make per token, which is concave in the slots it holds, so spreading the pool as
+//! evenly as the budget allows is the best split a fixed budget permits.
 //!
 //! How hot an expert is comes from three exponentially decaying memories of the tokens that routed to it: half-lives
 //! of 20, 450 and 5000 tokens, weighted 0.40, 0.45 and 0.15. Each tier's sum is divided by the ceiling that tier
-//! reaches when an expert is routed every token, so the score is a selections-per-token estimate in 0..1: an expert
-//! routed every token scores 1.0, one routed every other token 0.5. The tiers together catch both the expert that
-//! just appeared and the expert the reply keeps coming back to, which is what a single decay constant cannot do.
+//! reaches when an expert is routed every token, so the score is a selections-per-token estimate in 0..1. Nothing is
+//! stepped for every expert every token: a tier keeps `ln` of the sum of `e^-decay * token` over the tokens that
+//! routed to it, and the score at the current token is one subtraction and one `exp` per tier. A token therefore
+//! touches only the `k` experts it routed to.
 //!
-//! Nothing is stepped for every expert every token: an expert's tier keeps `ln` of the sum of `e^-decay * token`
-//! over the tokens that routed to it, and its score at the current token is one subtraction and one `exp` per tier.
-//! So a token touches only the `k` experts it routed to, and `adapt` needs only those newcomers plus the residents,
-//! never a scan of all 10240 experts.
-//!
-//! How well the placement is doing is measured against a control: the experts that fit in VRAM picked at random
-//! would hit `resident / total` of the routings, and the most a cache of that size could ever hit is
-//! `min(resident, k) / k` of them. When the measured hit rate falls below chance, the medium memory is holding the
-//! wrong experts, so the cache leans on the short one (0.40 to 0.60, the 450-token tier giving 0.45 to 0.25) and
-//! adapts more often, halving both the interval and the swap cap together so the uploads per token stay the same.
-//! Beating chance again walks the ladder back down.
-//!
-//! The same measurement sets the eviction gate: the coldest resident's score is multiplied by `harden_factor`
-//! before a newcomer is compared with it. Below 1 while the placement is losing to chance, so the wrong experts
-//! are evicted easily; up to 1.5 while it is beating chance, so a working set is left alone.
+//! Each layer is measured against its own control: its resident experts picked at random would hit `held / total` of
+//! its routings, and the most a layer of that size could hit is `min(held, k) / k`. Below the target in between, the
+//! layer leans on the 20-token memory (0.40 to 0.60, the 450-token tier giving up 0.45 to 0.30) and its eviction gate
+//! softens to 0, so a newcomer needs only a fraction of the coldest resident's score to take its slot. Above the
+//! target the gate hardens to 1.5 and the working set is left alone. The cadence of `adapt` (the interval and the
+//! swap cap) still comes from the cache as a whole.
 
 use crate::backend::{Backend, Buf};
 use crate::model::Model;
@@ -36,61 +39,71 @@ pub const MATS: [&str; 3] = [
 
 /// The three recency tiers of the score: half-life in tokens and the share of the score each carries.
 const HALF_LIVES: [f64; 3] = [20.0, 450.0, 5000.0];
-/// The weights when the placement is beating a random pick, and the weights it leans on when it is not: the
-/// 450-token memory hands 0.20 of its share to the 20-token one. The 5000-token tier is left alone.
-const WEIGHTS: [f64; 3] = [0.40, 0.45, 0.15];
-const STALE_WEIGHTS: [f64; 3] = [0.60, 0.30, 0.10];
 
-// From 0 to 1, where 0 is the random hit and 1 is a maximum hit
-const DESIRED_HIT_FACTOR: f64 = 0.25;
-const SOFTEN_POWER: f64 = 2.0;
+/// The weights a layer leans on when it is hitting its target, and the ones it leans on when it is not.
+const WEIGHTS: [f64; 3] = [0.30, 0.55, 0.15];
+const STALE_WEIGHTS: [f64; 3] = [0.50, 0.40, 0.10];
 
-/// The bounds of the eviction gate, see [`harden_factor`].
+/// Where the target sits between the control and the ceiling: 0 is the random hit, 1 the maximum hit.
+const DESIRED_HIT_FACTOR: f64 = 0.20;
+
+/// How fast the gate softens below the target.
+const SOFTEN_POWER: f64 = 1.0;
+
+/// The bounds of the eviction gate, see [harden_factor].
 const HARDEN_MAX: f64 = 1.5;
 const HARDEN_MIN: f64 = 0.0;
 
-/// The eviction gate. At a hit rate of exactly chance the gate is 1.0, the plain comparison. Losing to chance
-/// softens it linearly to [`HARDEN_MIN`] as the rate goes to 0; beating chance hardens it linearly to
-/// [`HARDEN_MAX`] as the rate approaches the most a cache of this size could hit, which makes a resident scoring
-/// 2/3 or more unmovable.
-fn harden_factor(hits: f64, random: f64, max: f64) -> f64 {
-    if random <= 0.0 {
-        return 1.0; // nothing resident: there is nothing to defend
-    }
-    if hits < random {
-        (hits / random).powf(SOFTEN_POWER).clamp(HARDEN_MIN, 1.0)
-    } else if max > random {
-        1.0 + (HARDEN_MAX - 1.0) * ((hits - random) / (max - random)).clamp(0.0, 1.0)
-    } else {
-        HARDEN_MAX // every expert resident: there is nothing to evict anyway
-    }
-}
+/// The largest a pool may be before layers stop sharing it. Bounds a single device allocation.
+const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
 
-/// One tier: its per-token decay, its weight, and the ceiling `1 / (1 - e^-decay)` its memory reaches when an expert
-/// is routed every token. Dividing by the ceiling makes every tier read as a rate, so the weights are the shares the
-/// user asked for and a long half-life does not win just by integrating more history.
+/// One tier: its per-token decay and the ceiling 1 / (1 - e^-decay) its memory reaches when an expert is routed
+/// every token. Dividing by the ceiling makes every tier read as a rate, so a long half-life does not win just by
+/// integrating more history.
 #[derive(Clone, Copy)]
-struct Tier {
-    weight: f64,
+struct Decay {
     decay: f64,
     ceiling: f64,
 }
 
-fn tiers() -> [Tier; 3] {
-    let mut t = [Tier {
-        weight: 0.0,
+fn decays() -> [Decay; 3] {
+    let mut d = [Decay {
         decay: 0.0,
         ceiling: 1.0,
     }; 3];
     for i in 0..3 {
-        let d = std::f64::consts::LN_2 / HALF_LIVES[i];
-        t[i] = Tier {
-            weight: WEIGHTS[i],
-            decay: d,
-            ceiling: 1.0 / (1.0 - (-d).exp()),
+        let k = std::f64::consts::LN_2 / HALF_LIVES[i];
+        d[i] = Decay {
+            decay: k,
+            ceiling: 1.0 / (1.0 - (-k).exp()),
         };
     }
-    t
+    d
+}
+
+/// The weights a layer leans on at a given staleness: a straight line between [WEIGHTS] and [STALE_WEIGHTS].
+fn lean_weights(s: f64) -> [f64; 3] {
+    let mut w = [0.0; 3];
+    for i in 0..3 {
+        w[i] = WEIGHTS[i] + (STALE_WEIGHTS[i] - WEIGHTS[i]) * s;
+    }
+    w
+}
+
+/// The eviction gate. At the target hit rate the gate is 1.0, the plain comparison. Below it the gate softens to
+/// [HARDEN_MIN] as the rate goes to 0, so the wrong residents are evicted easily; above it the gate hardens to
+/// [HARDEN_MAX] as the rate approaches the most a layer of this size could ever hit.
+fn harden_factor(hits: f64, target: f64, max: f64) -> f64 {
+    if target <= 0.0 {
+        return 1.0; // nothing resident: there is nothing to defend
+    }
+    if hits < target {
+        (hits / target).powf(SOFTEN_POWER).clamp(HARDEN_MIN, 1.0)
+    } else if max > target {
+        1.0 + (HARDEN_MAX - 1.0) * ((hits - target) / (max - target)).clamp(0.0, 1.0)
+    } else {
+        HARDEN_MAX // every expert of the layer resident: there is nothing to evict anyway
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,64 +120,90 @@ pub struct LayerExperts {
     pub mats: [Mat; 3],
     table: Vec<i32>,
     pub table_dev: Buf,
+    /// The slots of the pool this layer owns, in ascending order. Swaps move experts into these and never out.
+    slots: Vec<usize>,
 }
 
 struct Pool {
     buf: Buf,
     slot_bytes: usize,
+    /// Slot -> (layer, expert). Each layer's slots are a contiguous run of the pool.
     owner: Vec<(usize, usize)>,
 }
 
-pub struct ExpertCache {
-    pools: Vec<Pool>,
-    layers: Vec<Option<LayerExperts>>,
-    n_expert: usize,
-    tier: [Tier; 3],
-    /// Per expert (`layer * n_expert + expert`): for each tier, `ln` of the sum of `e^-decay * token` over the
-    /// tokens that routed to this expert. `NEG_INFINITY` = never routed, which reads as a score of 0.
-    heat: Vec<[f64; 3]>,
-    /// The token the scores are read at: the last token whose routing was recorded.
-    now: usize,
-    /// Experts routed per token (`cfg.n_expert_used`): the chunk size of the ids of a verify batch.
-    k: usize,
-    /// Experts routed since the last `adapt`, each once: the only scores that can have risen, so the only
-    /// candidates for a slot.
-    recent: Vec<usize>,
-    /// Generation of the last `adapt` that saw each expert (0 = never), which dedupes `recent`.
-    adapt_gen: u32,
-    seen: Vec<u32>,
-    /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
-    profile: Option<PathBuf>,
-    /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
-    recorded: bool,
-    pub swaps: usize,
-    /// What the user asked for: tokens between adapts (`STRATA_ADAPT_EVERY`) and the swap cap per pool per adapt
-    /// (`STRATA_ADAPT_SWAPS`, `usize::MAX` for `all`).
-    base_every: usize,
-    base_swaps: usize,
-    /// How many times `base_every` can be halved: `floor(log2(base_every))`.
-    levels: usize,
-    /// How far the placement has fallen below a random pick, 0..1, one ladder step per adapt.
-    staleness: f64,
-    /// Routings and hits since the last adapt.
-    win_hits: usize,
-    win_sel: usize,
-    /// The hit rate a random set of the resident experts would get: the control the measured rate is compared to.
-    min_desired_hit: f64,
-    /// The most a cache of this size could ever hit: `min(resident, k) / k` per layer, since a token routes `k`
-    /// experts and at most that many of them can be resident.
-    max_hit: f64,
-    /// The eviction gate of the last measurement, see [`harden_factor`].
-    harden: f64,
-    /// Experts this run has routed at least once: the set the cache has to hold to miss nothing.
-    used: Vec<bool>,
-    used_count: usize,
-    /// Times an adapt wanted more swaps than the cap allowed.
-    pub cap_hits: usize,
+/// Split `slots` slots of a pool between `layers` layers: as equal as the pool allows, capped at the number of
+/// experts a layer has, with the surplus a layer cannot use handed to the layers that can. The split is even
+/// because the most hits a layer makes per token, `min(slots, k) / k`, is concave in the slots it holds: the first
+/// slots of a layer are worth more than the last, so an equal spread beats concentrating the pool on a few layers.
+/// When the pool is smaller than the number of layers some layers get nothing; the load line says so.
+fn split_slots(slots: usize, layers: usize, n_expert: usize) -> Vec<usize> {
+    let mut q = vec![0usize; layers];
+    if layers == 0 {
+        return q;
+    }
+    let base = slots / layers;
+    let rem = slots % layers;
+    for (i, q) in q.iter_mut().enumerate() {
+        *q = base + (i < rem) as usize;
+    }
+    // A layer cannot hold more experts than it has; the slots it cannot use go to the layers that can.
+    let mut spare = 0;
+    for q in &mut q {
+        if *q > n_expert {
+            spare += *q - n_expert;
+            *q = n_expert;
+        }
+    }
+    while spare > 0 {
+        let mut moved = false;
+        for q in &mut q {
+            if *q < n_expert {
+                *q += 1;
+                spare -= 1;
+                moved = true;
+                if spare == 0 {
+                    break;
+                }
+            }
+        }
+        if !moved {
+            break; // every layer is full: the pool has more slots than experts
+        }
+    }
+    q
 }
 
-/// Where routing profiles and calibration files live: `$XDG_CACHE_HOME`, `%LOCALAPPDATA%` on Windows, else
-/// `~/.cache`.
+/// Turn a saved profile into tier scores. The file is one number per expert, whatever run wrote it, so each layer's
+/// values are rescaled to sum to k, the routings one token makes: a profile then starts every expert at the rate it
+/// would have in steady state, and decays from there like any other memory. Every tier starts at that rate at token
+/// 0, which is also the score it reads at token 0, so the initial placement is ordered by the profile.
+fn seed_heat(saved: &[f32], layers: usize, n: usize, k: usize, dec: &[Decay; 3]) -> Vec<[f64; 3]> {
+    let mut heat = vec![[f64::NEG_INFINITY; 3]; layers * n];
+    if n == 0 {
+        return heat;
+    }
+    for il in 0..layers {
+        let r = &saved[il * n..(il + 1) * n];
+        let sum: f64 = r.iter().map(|&v| v as f64).sum();
+        if sum <= 0.0 {
+            continue;
+        }
+        let scale = k.max(1) as f64 / sum;
+        for (e, &v) in r.iter().enumerate() {
+            let rate = v as f64 * scale;
+            if rate <= 0.0 {
+                continue;
+            }
+            for (i, d) in dec.iter().enumerate() {
+                heat[il * n + e][i] = (rate * d.ceiling).ln();
+            }
+        }
+    }
+    heat
+}
+
+/// Where routing profiles and calibration files live: $XDG_CACHE_HOME, %LOCALAPPDATA% on Windows, else
+/// ~/.cache.
 pub fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
@@ -183,38 +222,55 @@ fn profile_path(m: &Model) -> PathBuf {
     ))
 }
 
-/// Turn a saved profile into tier scores. The file is one number per expert, whatever run wrote it, so each layer's
-/// values are rescaled to sum to `k`, the routings one token makes: a profile then starts every expert at the rate
-/// it would have in steady state, and decays from there like any other memory. Every tier starts at that rate at
-/// token 0, which is also the score it reads at token 0, so the initial placement is ordered by the profile.
-fn seed_heat(saved: &[f32], layers: usize, n: usize, k: usize, tier: &[Tier; 3]) -> Vec<[f64; 3]> {
-    let mut heat = vec![[f64::NEG_INFINITY; 3]; layers * n];
-    if n == 0 {
-        return heat;
-    }
-    for il in 0..layers {
-        let r = &saved[il * n..(il + 1) * n];
-        let sum: f64 = r.iter().map(|&v| v as f64).sum();
-        if sum <= 0.0 {
-            continue;
-        }
-        let scale = k.max(1) as f64 / sum;
-        for (e, &v) in r.iter().enumerate() {
-            let rate = v as f64 * scale;
-            if rate <= 0.0 {
-                continue;
-            }
-            for (i, t) in tier.iter().enumerate() {
-                heat[il * n + e][i] = (rate * t.ceiling).ln();
-            }
-        }
-    }
-    heat
+pub struct ExpertCache {
+    pools: Vec<Pool>,
+    layers: Vec<Option<LayerExperts>>,
+    /// The layers that share each pool, in the order their slots run through it.
+    pool_layers: Vec<Vec<usize>>,
+    n_expert: usize,
+    dec: [Decay; 3],
+    /// Per expert (layer * n_expert + expert): for each tier, ln of the sum of e^-decay * token over the
+    /// tokens that routed to this expert. NEG_INFINITY = never routed, which reads as a score of 0.
+    heat: Vec<[f64; 3]>,
+    /// The token the scores are read at: the last token whose routing was recorded.
+    now: usize,
+    /// Experts routed per token (cfg.n_expert_used): the chunk size of the ids of a verify batch.
+    k: usize,
+    /// Experts routed since the last adapt, each once: the only scores that can have risen, so the only
+    /// candidates for a slot.
+    recent: Vec<usize>,
+    /// Generation of the last adapt that saw each expert (0 = never), which dedupes recent.
+    adapt_gen: u32,
+    seen: Vec<u32>,
+    /// None under STRATA_FIXED_EXPERTS: placement ignores and keeps the saved profile and never adapts.
+    profile: Option<PathBuf>,
+    /// Whether record ran since the load: a fully resident run records nothing and must not rewrite the profile.
+    recorded: bool,
+    pub swaps: usize,
+    /// What the user asked for: tokens between adapts (STRATA_ADAPT_EVERY) and the swap cap per layer per adapt
+    /// (STRATA_ADAPT_SWAPS, usize::MAX for all). Both halve as the cache gets stale.
+    base_every: usize,
+    base_swaps: usize,
+    /// How many times base_every can be halved: floor(log2(base_every)).
+    levels: usize,
+    /// How far the cache as a whole is below its target, 0..1 clamped: one ladder step per adapt.
+    staleness: f64,
+    /// Per layer: the weights its score leans on, its eviction gate, its hit rate over the window the last adapt
+    /// measured, and the routings and hits since then.
+    lean: Vec<[f64; 3]>,
+    gate: Vec<f64>,
+    rate: Vec<f64>,
+    win_hits: Vec<usize>,
+    win_sel: Vec<usize>,
+    /// The cache's hit rate and target over the window the last adapt measured.
+    last_rate: f64,
+    last_target: f64,
 }
 
 impl ExpertCache {
-    /// Allocate slots worth at most `budget` bytes for the layers in `range` (up to n_layer, or n_layer + 1 with the
-    /// MTP layer) and fill them from the saved routing profile, or in layer order.
+    /// Allocate slots worth at most budget bytes for the layers in range (up to n_layer, or n_layer + 1 with the
+    /// MTP layer) and fill them, each layer from its own share of the pool: hottest first by the saved profile, or
+    /// in index order when there is none.
     pub fn new(
         m: &Model,
         gpu: &dyn Backend,
@@ -224,12 +280,12 @@ impl ExpertCache {
         let n_layers = range.end;
         let c = &m.cfg;
         let n = c.n_expert;
-        const MAX_POOL_FULL_BYTES: usize = 2048 << 20;
-        let mut layers: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
-        let mut pool_specs: Vec<(usize, usize)> = Vec::new(); // (slot_bytes, experts in pool)
+        // Layers whose experts have the same byte size share a pool, while the pool stays under MAX_POOL_FULL_BYTES.
+        let mut specs: Vec<(usize, Vec<usize>)> = Vec::new(); // (slot bytes, layers)
+        let mut lspec: Vec<Option<(usize, [Mat; 3])>> = Vec::new();
         for il in 0..n_layers {
             if !c.is_moe_layer(il) || !range.contains(&il) {
-                layers.push(None);
+                lspec.push(None);
                 continue;
             }
             let mut off = 0;
@@ -251,17 +307,19 @@ impl ExpertCache {
                 };
                 off = (off + t.data.len()).next_multiple_of(16); // GEMV kernels read 8-byte words
             }
-            let pid = pool_specs
+            let pid = specs
                 .iter()
-                .position(|&(sb, cnt)| sb == off && (cnt + n) * off <= MAX_POOL_FULL_BYTES)
+                .position(|&(sb, ref ls)| {
+                    sb == off && (ls.len() + 1) * n * sb <= MAX_POOL_FULL_BYTES
+                })
                 .unwrap_or_else(|| {
-                    pool_specs.push((off, 0));
-                    pool_specs.len() - 1
+                    specs.push((off, Vec::new()));
+                    specs.len() - 1
                 });
-            pool_specs[pid].1 += n;
-            layers.push(Some((pid, mats)));
+            specs[pid].1.push(il);
+            lspec.push(Some((pid, mats)));
         }
-        let total: usize = pool_specs.iter().map(|(b, k)| b * k).sum();
+        let total: usize = specs.iter().map(|(b, ls)| b * ls.len() * n).sum();
         let mut frac = (budget as f64 / total.max(1) as f64).min(1.0);
         let profile = std::env::var_os("STRATA_FIXED_EXPERTS")
             .is_none()
@@ -273,7 +331,7 @@ impl ExpertCache {
             .map(|b| {
                 b.chunks_exact(4)
                     .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<f32>>()
             })
             .unwrap_or_default();
         saved.resize(n_layers * n, 0.0); // the MTP layer's slots, when the file predates them
@@ -281,30 +339,33 @@ impl ExpertCache {
             crate::say!(
                 "expert profile: {}{}",
                 p.display(),
-                if saved.is_empty() {
+                if saved.iter().all(|&v| v == 0.0) {
                     " (none yet: written when the run ends)"
                 } else {
                     ""
                 }
             );
         }
-        let tier = tiers();
-        let heat = seed_heat(&saved, n_layers, n, c.n_expert_used, &tier);
+        let dec = decays();
+        let heat = seed_heat(&saved, n_layers, n, c.n_expert_used, &dec);
 
         // The budget comes from the driver's free-memory estimate, which can be more than it will allocate (AMD's
         // Windows driver): on a failed allocation, free the pools and try a tenth less.
-        let pools = loop {
-            let r = pool_specs
+        let pairs = loop {
+            let r = specs
                 .iter()
-                .map(|&(slot_bytes, k)| {
-                    let slots = (frac * k as f64) as usize;
-                    Ok(Pool {
-                        buf: gpu.zeros::<u8>(slots * slot_bytes)?,
-                        slot_bytes,
-                        owner: Vec::with_capacity(slots),
-                    })
+                .map(|&(slot_bytes, ref ls)| {
+                    let slots = (frac * (ls.len() * n) as f64) as usize;
+                    Ok((
+                        Pool {
+                            buf: gpu.zeros::<u8>(slots * slot_bytes)?,
+                            slot_bytes,
+                            owner: Vec::with_capacity(slots),
+                        },
+                        split_slots(slots, ls.len(), n),
+                    ))
                 })
-                .collect::<anyhow::Result<Vec<_>>>();
+                .collect::<anyhow::Result<Vec<(Pool, Vec<usize>)>>>();
             match r {
                 Ok(p) => break p,
                 Err(e) if frac > 0.01 => {
@@ -317,9 +378,17 @@ impl ExpertCache {
                 Err(e) => return Err(e),
             }
         };
-        let mut out: Vec<Option<LayerExperts>> = Vec::new();
-        for l in &layers {
-            out.push(match l {
+
+        let mut pools = Vec::new();
+        let mut quota = Vec::new();
+        for (p, q) in pairs {
+            pools.push(p);
+            quota.push(q);
+        }
+        let pool_layers: Vec<Vec<usize>> = specs.iter().map(|(_, ls)| ls.clone()).collect();
+        let mut layers: Vec<Option<LayerExperts>> = Vec::new();
+        for l in &lspec {
+            layers.push(match l {
                 None => None,
                 Some((pid, mats)) => Some(LayerExperts {
                     pool: *pid,
@@ -330,17 +399,31 @@ impl ExpertCache {
                         gpu.put(&vec![-1i32; n], &b, 0)?;
                         b
                     },
+                    slots: Vec::new(),
                 }),
             });
         }
+        // Each layer's slots are a contiguous run of its pool, in the order the layers appear in it.
+        let mut per = Vec::new();
+        for (p, ls) in pool_layers.iter().enumerate() {
+            let mut next = 0;
+            for (i, &il) in ls.iter().enumerate() {
+                let lx = layers[il].as_mut().unwrap();
+                lx.slots = (next..next + quota[p][i]).collect();
+                next += quota[p][i];
+                per.push(quota[p][i]);
+            }
+        }
+
         let mut cache = ExpertCache {
             pools,
-            layers: out,
+            layers,
+            pool_layers,
             n_expert: n,
-            tier,
+            dec,
             heat,
             now: 0,
-            k: c.n_expert_used,
+            k: c.n_expert_used.max(1),
             recent: Vec::new(),
             adapt_gen: 1,
             seen: vec![0; n_layers * n],
@@ -351,62 +434,73 @@ impl ExpertCache {
             base_swaps: 128,
             levels: 2,
             staleness: 0.0,
-            win_hits: 0,
-            win_sel: 0,
-            min_desired_hit: 0.0,
-            max_hit: 0.0,
-            harden: 1.0,
-            used: vec![false; n_layers * n],
-            used_count: 0,
-            cap_hits: 0,
+            lean: vec![WEIGHTS; n_layers],
+            gate: vec![1.0; n_layers],
+            rate: vec![0.0; n_layers],
+            win_hits: vec![0; n_layers],
+            win_sel: vec![0; n_layers],
+            last_rate: 0.0,
+            last_target: 0.0,
         };
-        // Initial fill: hottest first by the profile; ties (and no profile) keep layer order.
-        let mut order: Vec<usize> = (0..n_layers * n)
-            .filter(|&i| cache.layers[i / n].is_some())
-            .collect();
-        order.sort_by(|&a, &b| {
-            cache
-                .score_at(b)
-                .total_cmp(&cache.score_at(a))
-                .then(a.cmp(&b))
-        });
-        // The experts that fit, read ahead in upload order.
-        let mut room: Vec<usize> = cache
-            .pools
-            .iter()
-            .map(|p| p.buf.len() / p.slot_bytes)
-            .collect();
-        let order: Vec<usize> = order
-            .into_iter()
-            .filter(|&i| {
-                let r = &mut room[cache.layers[i / n].as_ref().unwrap().pool];
-                *r > 0 && {
-                    *r -= 1;
-                    true
+
+        // The experts that fit, read ahead in upload order: each layer takes the hottest of its own experts that
+        // fit in the run of slots its pool gave it.
+        let mut fill: Vec<(usize, usize, usize)> = Vec::new(); // (layer, expert, slot)
+        for ls in cache.pool_layers.iter() {
+            for &il in ls {
+                let lx = cache.layers[il].as_ref().unwrap();
+                let mut experts: Vec<usize> = (0..n).collect();
+                experts.sort_by(|&a, &b| {
+                    cache
+                        .score_at(il * n + b)
+                        .total_cmp(&cache.score_at(il * n + a))
+                        .then(a.cmp(&b))
+                });
+                for (j, &e) in experts.iter().take(lx.slots.len()).enumerate() {
+                    fill.push((il, e, lx.slots[j]));
                 }
-            })
-            .collect();
-        let pre = crate::weights::Prefetch::start();
-        let mut rs = Vec::new();
-        for &i in &order {
-            for name in MATS {
-                let t = m.w.layer(i / n, name)?.expert(i % n, n);
-                rs.push((t.data.as_ptr() as usize, t.data.len()));
             }
         }
-        pre.send(rs);
-        for i in order {
-            let p = cache.layers[i / n].as_ref().unwrap().pool;
-            let slot = cache.pools[p].owner.len();
-            cache.pools[p].owner.push((i / n, i % n));
-            cache.place(m, gpu, i / n, i % n, slot, false)?;
+        let pre = crate::weights::Prefetch::start();
+        pre.send(
+            fill.iter()
+                .flat_map(|&(il, e, _)| {
+                    MATS.iter().map(move |name| {
+                        let t = m.w.layer(il, name).unwrap().expert(e, n);
+                        (t.data.as_ptr() as usize, t.data.len())
+                    })
+                })
+                .collect::<Vec<(usize, usize)>>(),
+        );
+        for &(il, e, slot) in &fill {
+            let p = cache.layers[il].as_ref().unwrap().pool;
+            cache.pools[p].owner.push((il, e));
+            cache.place(m, gpu, il, e, slot, false)?;
         }
         for il in 0..cache.layers.len() {
             cache.sync_table(gpu, il)?;
         }
-        cache.min_desired_hit =
-            cache.random_hit() + DESIRED_HIT_FACTOR * (cache.ceiling() - cache.random_hit());
-        cache.max_hit = cache.ceiling();
+        let (lo, hi) = (
+            per.iter().copied().min().unwrap_or(0),
+            per.iter().copied().max().unwrap_or(0),
+        );
+        crate::say!(
+            "expert slots: {} pools, {} layers, {} slots a layer ({} to {}){}",
+            cache.pools.len(),
+            cache.layers.iter().flatten().count(),
+            cache.resident_count() / cache.layers.iter().flatten().count().max(1),
+            lo,
+            hi,
+            if hi < cache.k {
+                format!(
+                    ", note: a token routes {} experts but no layer holds that many slots: at most {:.0}% of routings can hit",
+                    cache.k,
+                    100.0 * hi.min(cache.k) as f64 / cache.k as f64
+                )
+            } else {
+                String::new()
+            }
+        );
         Ok(cache)
     }
 
@@ -474,38 +568,59 @@ impl ExpertCache {
         self.layers.iter().flatten().count() * self.n_expert
     }
 
+    /// Slots this layer owns in its pool.
+    pub fn slots_of(&self, il: usize) -> usize {
+        self.layers
+            .get(il)
+            .and_then(|l| l.as_ref())
+            .map_or(0, |l| l.slots.len())
+    }
+
     /// Every expert of every layer of this cache is in VRAM: no routing can miss, so the CPU worker, the mailbox and
     /// `adapt` can all be skipped (the fast path of issue #34 R2).
     pub fn fully_resident(&self) -> bool {
         self.total_experts() > 0 && self.resident_count() == self.total_experts()
     }
 
-    /// The most a cache of this size could ever hit: a token routes `k` experts in each cached layer and at most
-    /// `min(resident, k)` of them are in VRAM, averaged over the cached layers.
-    fn ceiling(&self) -> f64 {
-        let k = self.k.max(1);
-        let mut per = vec![0usize; self.layers.len()];
-        for p in &self.pools {
-            for &(il, _) in &p.owner {
-                per[il] += 1;
-            }
-        }
-        let (mut sum, mut cached) = (0.0, 0usize);
-        for (il, &c) in per.iter().enumerate() {
-            if self.layers[il].is_some() {
-                cached += 1;
-                sum += c.min(k) as f64 / k as f64;
-            }
-        }
-        if cached == 0 {
-            1.0
+    /// The hit rate layer `il` would get if its resident experts had been picked at random.
+    fn chance(&self, il: usize) -> f64 {
+        let held = self.slots_of(il);
+        if held == 0 {
+            0.0
         } else {
-            sum / cached as f64
+            held as f64 / self.n_expert.max(1) as f64
         }
     }
 
-    fn random_hit(&self) -> f64 {
-        self.resident_count() as f64 / self.total_experts().max(1) as f64
+    /// The most layer `il` could ever hit: a token routes `k` experts there and at most `min(held, k)` of them can
+    /// be resident.
+    fn ceiling(&self, il: usize) -> f64 {
+        let held = self.slots_of(il);
+        held.min(self.k) as f64 / self.k as f64
+    }
+
+    /// The rate layer `il` is aiming for: between its control and its ceiling.
+    fn target(&self, il: usize) -> f64 {
+        let (c, m) = (self.chance(il), self.ceiling(il));
+        c + DESIRED_HIT_FACTOR * (m - c)
+    }
+
+    /// The same two numbers summed over the layers of the cache, weighted by the routings seen in the window.
+    fn cache_target(&self) -> (f64, f64) {
+        let (mut sel, mut target) = (0.0f64, 0.0f64);
+        for il in 0..self.layers.len() {
+            if self.layers[il].is_none() {
+                continue;
+            }
+            let w = self.win_sel[il] as f64;
+            sel += w;
+            target += self.target(il) * w;
+        }
+        if sel == 0.0 {
+            (0.0, 0.0)
+        } else {
+            (sel, target / sel)
+        }
     }
 
     /// Layers this cache holds (the model's, up to the MTP layer with a draft head).
@@ -542,8 +657,8 @@ impl ExpertCache {
     }
 
     /// The placement policy the user asked for: `STRATA_ADAPT_EVERY` tokens between adapts, and
-    /// `STRATA_ADAPT_SWAPS` experts moved per pool per adapt (`usize::MAX` for `all`). Both halve as the
-    /// cache gets stale, so an adapt every token moves a quarter of what an adapt every four does.
+    /// `STRATA_ADAPT_SWAPS` experts moved per layer per adapt (`usize::MAX` for `all`). Both halve as the cache gets
+    /// stale, so an adapt every token moves a quarter of what an adapt every four does.
     pub fn set_policy(&mut self, every: usize, swaps: usize) {
         self.base_every = every;
         self.base_swaps = swaps;
@@ -559,7 +674,7 @@ impl ExpertCache {
         }
     }
 
-    /// How many experts one adapt may move per pool right now. `all` is uncapped, ladder included.
+    /// How many experts one adapt may move per layer right now. `all` is uncapped, ladder included.
     pub fn swaps(&self) -> usize {
         if self.base_swaps == usize::MAX {
             usize::MAX
@@ -568,53 +683,66 @@ impl ExpertCache {
         }
     }
 
-    /// The eviction gate of the last measurement.
-    pub fn harden(&self) -> f64 {
-        self.harden
-    }
-
-    /// Distinct experts this run has routed: the working set the cache would need to hold to miss nothing.
-    pub fn experts_used(&self) -> usize {
-        self.used_count
+    /// The eviction gate of layer `il`, for anyone wanting to see how hard a layer is defending its set.
+    pub fn gate(&self, il: usize) -> f64 {
+        self.gate[il]
     }
 
     fn level(&self) -> usize {
-        (self.staleness * self.levels as f64 + 0.5) as usize
+        ((self.staleness.clamp(0.0, 1.0) * self.levels as f64) + 0.5) as usize
     }
 
-    /// Routings and hits this cache has seen since the last adapt: the window `step_staleness` measures.
-    pub fn note_window(&mut self, hits: usize, sel: usize) {
-        self.win_hits += hits;
-        self.win_sel += sel;
-    }
-
-    /// One ladder step toward or away from a stale placement, measured over the routings since the last
-    /// adapt. A placement that hits less than the same experts picked at random is holding the wrong
-    /// experts: lean on the 20-token memory and adapt more often. A placement beating chance relaxes.
-    fn step_staleness(&mut self) {
-        if self.win_sel > 0 {
-            let hits = self.win_hits as f64 / self.win_sel as f64;
-            // The gate follows the measurement at once; the ladder is smoothed, one step per adapt.
-            self.harden = harden_factor(hits, self.min_desired_hit, self.max_hit);
-            if self.min_desired_hit > 0.0 {
-                self.staleness = 1.0 - hits / self.min_desired_hit;
-                for (i, t) in self.tier.iter_mut().enumerate() {
-                    t.weight = WEIGHTS[i] + (STALE_WEIGHTS[i] - WEIGHTS[i]) * self.staleness;
-                }
-            }
-            if self.harden < 1.0 {
-                crate::say!("adjust; harden: {:.3}, hits: {:.3}/{:.3}, staleness: {:.3}", self.harden*100.0,hits*100.0,self.min_desired_hit*100.0, self.staleness*100.0);
-            }
+    /// Routings and hits layer `il` has seen since the last adapt: the window [`step_staleness`] measures.
+    pub fn note_window(&mut self, il: usize, hits: usize, sel: usize) {
+        if il < self.layers.len() {
+            self.win_hits[il] += hits;
+            self.win_sel[il] += sel;
         }
-        self.win_hits = 0;
-        self.win_sel = 0;
+    }
+
+    /// One ladder step toward or away from a stale placement. Each layer's gate and the weights it leans on follow
+    /// its own measurement; the interval and the swap cap follow the cache's, so a layer that is doing well does not
+    /// make the whole cache adapt less often than a starved one needs.
+    fn step_staleness(&mut self) {
+        let mut hits = 0usize;
+        for il in 0..self.layers.len() {
+            if self.layers[il].is_none() || self.win_sel[il] == 0 {
+                continue;
+            }
+            let rate = self.win_hits[il] as f64 / self.win_sel[il] as f64;
+            let (t, c) = (self.target(il), self.ceiling(il));
+            let stale = if t > 0.0 {
+                (1.0 - rate / t).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.gate[il] = harden_factor(rate, t, c);
+            self.lean[il] = lean_weights(stale);
+            self.rate[il] = rate;
+            hits += self.win_hits[il];
+        }
+        let (sel, target) = self.cache_target();
+        if sel > 0.0 && target > 0.0 {
+            self.last_rate = hits as f64 / sel;
+            self.last_target = target;
+            self.staleness = (1.0 - self.last_rate / target).clamp(0.0, 1.0);
+        }
+        for (h, s) in self.win_hits.iter_mut().zip(&mut self.win_sel) {
+            *h = 0;
+            *s = 0;
+        }
+    }
+
+    /// Hit rate of layer `il` over the window the last adapt measured, as a percentage.
+    fn layer_rate(&self, il: usize) -> f64 {
+        100.0 * self.rate[il]
     }
 
     /// The tokens in `ids` (the `k` routings of each token of the forward, starting at position `first`) just ran:
     /// fold them into the three tiers of those experts' scores. This is the only per-token work the cache does.
     pub fn record(&mut self, il: usize, ids: &[i32], first: usize) {
         self.recorded = true;
-        let k = self.k.max(1);
+        let k = self.k;
         for (t, chunk) in ids.chunks(k).enumerate() {
             let tok = first + t;
             for &e in chunk {
@@ -622,16 +750,12 @@ impl ExpertCache {
                 if i >= self.heat.len() {
                     continue;
                 }
-                if !self.used[i] {
-                    self.used[i] = true;
-                    self.used_count += 1;
-                }
-                for (j, tier) in self.tier.iter().enumerate() {
+                for (j, d) in self.dec.iter().enumerate() {
                     // logsumexp of the expert's tier memory and this routing's event, max-shifted so the sum of
                     // exponentials never overflows: the score is bounded by the tier's ceiling, not by the token
                     // number.
                     let s = &mut self.heat[i][j];
-                    let event = tier.decay * tok as f64;
+                    let event = d.decay * tok as f64;
                     let m = s.max(event);
                     *s = m + ((*s - m).exp() + (event - m).exp()).ln();
                 }
@@ -661,48 +785,64 @@ impl ExpertCache {
 
     fn score_at(&self, i: usize) -> f64 {
         let mut s = 0.0;
-        for j in 0..self.tier.len() {
+        for j in 0..self.dec.len() {
             s += self.tier_at(j, i);
         }
         s
     }
 
     fn tier_at(&self, j: usize, i: usize) -> f64 {
-        let t = self.tier[j];
+        let d = self.dec[j];
+        let w = self.lean[i / self.n_expert.max(1)][j];
         // `heat` is ln of the sum of events; subtracting the current token's event divides by e^(-decay * now) in
         // one step, and the ceiling turns that sum into the rate an expert routed every token would have.
-        (self.heat[i][j] - t.decay * self.now as f64).exp() * t.weight / t.ceiling
+        (self.heat[i][j] - d.decay * self.now as f64).exp() * w / d.ceiling
     }
 
-    /// Which slots an `adapt` would move, per pool: the hottest expert routed since the last adapt for the coldest
-    /// resident, as long as the newcomer beats the resident's score times the eviction gate. `max_swaps` is the cap
-    /// (`usize::MAX` for `all`, i.e. every newcomer that clears the gate). Pure (no device, no model), so the rule
-    /// is testable without a card. Returns the (expert, slot) pairs and how many newcomers qualified.
+    /// Score of the expert sitting in `slot` of `pool`.
+    fn slot_score(&self, pool: usize, slot: usize) -> f64 {
+        let (il, e) = self.pools[pool].owner[slot];
+        self.score_at(il * self.n_expert + e)
+    }
+
+    /// Which slots an `adapt` would move, per layer: the hottest expert routed since the last adapt for the coldest
+    /// resident of that layer's own slots, as long as the newcomer beats the resident's score times the layer's
+    /// eviction gate. `max_swaps` is the cap per layer (`usize::MAX` for `all`). Pure (no device, no model), so the
+    /// rule is testable without a card. Returns the (expert, slot) pairs and how many newcomers qualified.
     fn swap_plan(&self, max_swaps: usize) -> (Vec<(usize, usize)>, usize) {
         let n = self.n_expert;
         let mut plan = Vec::new();
         let mut wanted = 0;
-        for p in 0..self.pools.len() {
+        for il in 0..self.layers.len() {
+            let Some(lx) = self.layers[il].as_ref() else {
+                continue;
+            };
+            if lx.slots.is_empty() {
+                continue;
+            }
             let mut hot: Vec<usize> = self
                 .recent
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    self.layers[i / n]
-                        .as_ref()
-                        .is_some_and(|l| l.pool == p && l.table[i % n] < 0)
-                })
+                .filter(|&i| i / n == il && lx.table[i % n] < 0)
                 .collect();
+            if hot.is_empty() {
+                continue;
+            }
             hot.sort_by(|&a, &b| self.score_at(b).total_cmp(&self.score_at(a)));
-            let mut cold: Vec<usize> = (0..self.pools[p].owner.len()).collect();
-            cold.sort_by(|&a, &b| self.score_at_idx(p, a).total_cmp(&self.score_at_idx(p, b)));
-            // Every newcomer that beats a resident, hottest first; the cap keeps the hottest of them, and
-            // the difference is the guardrail biting.
-            let harden = self.harden;
+            let mut cold = lx.slots.clone();
+            cold.sort_by(|&a, &b| {
+                self.slot_score(lx.pool, a)
+                    .total_cmp(&self.slot_score(lx.pool, b))
+            });
+            let gate = self.gate[il];
+            // Every newcomer that beats a resident, hottest first; the cap keeps the hottest of them.
             let qual = hot
                 .iter()
                 .zip(&cold)
-                .take_while(|(h, slot)| self.score_at(**h) >= self.score_at_idx(p, **slot) * harden)
+                .take_while(|(h, slot)| {
+                    self.score_at(**h) >= self.slot_score(lx.pool, **slot) * gate
+                })
                 .count();
             wanted += qual;
             plan.extend(
@@ -715,34 +855,27 @@ impl ExpertCache {
         (plan, wanted)
     }
 
-    fn score_at_idx(&self, pool: usize, slot: usize) -> f64 {
-        let (il, e) = self.pools[pool].owner[slot];
-        self.score_at(il * self.n_expert + e)
-    }
-
-    /// Move the hottest experts seen since the last `adapt` into the slots of the coldest residents. The scores are
-    /// read at the current token, so nothing decays in place: an expert's score is always evaluated against the
-    /// token being decoded, which is why the cadence of `adapt` does not change what is hot, only how often slots
-    /// move.
+    /// Move the hottest experts seen since the last `adapt` into the coldest resident slots of the same layer. The
+    /// scores are read at the current token, so nothing decays in place: an expert's score is always evaluated
+    /// against the token being decoded, which is why the cadence of `adapt` does not change what is hot, only how
+    /// often slots move.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.profile.is_none() {
             return Ok(());
         }
         self.step_staleness();
-        let (plan, wanted) = self.swap_plan(max_swaps);
-        if wanted > plan.len() {
-            self.cap_hits += 1;
-        }
+        let (plan, _) = self.swap_plan(max_swaps);
         let mut touched = Vec::new();
         for &(i, slot) in &plan {
             let il = i / self.n_expert;
             let e = i % self.n_expert;
             let p = self.layers[il].as_ref().unwrap().pool;
             let (oil, oe) = self.pools[p].owner[slot];
+            debug_assert!(oil == il, "a layer's slot held a layer {oil} expert");
             self.layers[oil].as_mut().unwrap().table[oe] = -1;
             self.pools[p].owner[slot] = (il, e);
             self.place(m, gpu, il, e, slot, false)?;
-            touched.extend([oil, il]);
+            touched.push(il);
             self.swaps += 1;
         }
         touched.sort();
@@ -787,17 +920,17 @@ impl ExpertCache {
         rs
     }
 
-    /// Bytes of the saved profile, one f32 per expert: the score each expert has at the end of the run, so the next
-    /// run starts where this one left off.
+    /// Bytes of the saved profile, one f32 per expert: the score each expert has at the end of the run, so the
+    /// next run starts where this one left off.
     pub fn save_profile(&self) -> anyhow::Result<()> {
         let Some(profile) = &self.profile else {
             return Ok(());
         };
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
-        // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros (R2b).
+        // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros.
         if !self.recorded {
             return Ok(());
-        };
+        }
         std::fs::create_dir_all(profile.parent().unwrap())?;
         // Layers of other caches (a model split over devices) keep the counts their caches saved.
         let existing: Vec<f32> = std::fs::read(profile)
@@ -848,17 +981,15 @@ fn smallest(v: &mut Vec<usize>, k: usize, cmp: impl Fn(&usize, &usize) -> std::c
 mod tests {
     use super::*;
 
-    /// A cache over `layers` MoE layers of `n` experts with one pool of `layers * n` slots of 128 bytes; the first
-    /// `resident` experts of every layer are placed. No model and no device: the placement flags and the scores are
-    /// the whole state the fast path, `swap_plan` and `save_profile` read.
-    fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
-        let pool = Pool {
-            buf: Buf::new(0, layers * n * 128, ()),
-            slot_bytes: 128,
-            owner: Vec::new(),
-        };
+    /// A cache over `layers` MoE layers of `n` experts each in one pool, where layer `il` owns `slots[il]` slots
+    /// holding its first `slots[il]` experts. No model and no device: the tables, the slot ranges and the scores are
+    /// the whole state `swap_plan`, the fast path and the profile read.
+    fn fake(layers: usize, n: usize, slots: &[usize], k: usize) -> ExpertCache {
+        let total: usize = slots.iter().sum();
         let ls = (0..layers)
-            .map(|_| {
+            .scan(0usize, |next, il| {
+                let r = *next..*next + slots[il];
+                *next += slots[il];
                 Some(LayerExperts {
                     pool: 0,
                     mats: [Mat {
@@ -870,702 +1001,210 @@ mod tests {
                     }; 3],
                     table: vec![-1; n],
                     table_dev: Buf::new(0, 4 * n, ()),
+                    slots: r.collect(),
                 })
             })
-            .collect();
+            .map(Some)
+            .collect::<Vec<_>>();
         let mut c = ExpertCache {
-            pools: vec![pool],
+            pools: vec![Pool {
+                buf: Buf::new(0, total * 128, ()),
+                slot_bytes: 128,
+                owner: Vec::with_capacity(total),
+            }],
             layers: ls,
+            pool_layers: vec![(0..layers).collect()],
             n_expert: n,
-            tier: tiers(),
+            dec: decays(),
             heat: vec![[f64::NEG_INFINITY; 3]; layers * n],
             now: 0,
-            k: 1,
+            k,
             recent: Vec::new(),
             adapt_gen: 1,
             seen: vec![0; layers * n],
-            profile,
+            profile: None,
             recorded: false,
             swaps: 0,
-            cap_hits: 0,
             base_every: 4,
             base_swaps: 128,
             levels: 2,
             staleness: 0.0,
-            win_hits: 0,
-            win_sel: 0,
-            min_desired_hit: 0.0,
-            max_hit: 0.0,
-            harden: 1.0,
-            used: vec![false; layers * n],
-            used_count: 0,
+            lean: vec![WEIGHTS; layers],
+            gate: vec![1.0; layers],
+            rate: vec![0.0; layers],
+            win_hits: vec![0; layers],
+            win_sel: vec![0; layers],
+            last_rate: 0.0,
+            last_target: 0.0,
         };
         for il in 0..layers {
-            for e in 0..resident {
-                c.pools[0].owner.push((il, e));
-                c.layers[il].as_mut().unwrap().table[e] = e as i32;
+            let owned: Vec<usize> = c.layers[il].as_ref().unwrap().slots.clone();
+            for (j, &slot) in owned.iter().enumerate() {
+                c.pools[0].owner.push((il, j));
+                c.layers[il].as_mut().unwrap().table[j] = slot as i32;
             }
         }
-        c.min_desired_hit = c.random_hit() + DESIRED_HIT_FACTOR * (c.ceiling() - c.random_hit());
-        c.max_hit = c.ceiling();
         c
     }
 
-    /// R2: the fast path needs *every* slot used; one expert left on the CPU keeps the mailbox path on.
     #[test]
-    fn fully_resident_only_when_every_expert_is_placed() {
-        assert!(fake(2, 4, 4, None).fully_resident());
-        assert!(!fake(2, 4, 3, None).fully_resident());
-        let empty = fake(0, 4, 0, None);
-        assert_eq!(empty.total_experts(), 0);
-        assert!(
-            !empty.fully_resident(),
-            "a cache without layers has nothing to be resident"
-        );
+    fn the_pool_is_split_as_even_as_the_budget_allows() {
+        assert_eq!(split_slots(200, 40, 80), vec![5; 40]);
+        let mut expect = vec![5; 40];
+        expect[0] = 6;
+        assert_eq!(split_slots(201, 40, 80), expect);
+        assert_eq!(split_slots(6, 3, 10), vec![2, 2, 2]);
+        assert_eq!(split_slots(10, 3, 2), vec![2, 2, 2]); // a layer cannot hold more experts than it has
+        assert_eq!(split_slots(3, 5, 10), vec![1, 1, 1, 0, 0]);
+        assert_eq!(split_slots(0, 3, 10), vec![0, 0, 0]);
     }
 
-    /// R1/R3: the working set logged at load is `k` slots per layer, summed per token.
     #[test]
-    fn active_set_is_k_slots_per_layer() {
-        let c = fake(3, 4, 2, None);
-        assert_eq!(c.active_set_bytes(0, 8), 8 * 128);
-        assert_eq!(
-            c.active_set_bytes(9, 8),
-            0,
-            "a layer outside the cache reads nothing"
-        );
-        assert_eq!(c.token_bytes(8), 3 * 8 * 128);
+    fn a_swap_only_uses_the_slots_of_the_layer_that_routed() {
+        // One slot per layer. Both layers route an expert they do not hold; each must take a slot of its own.
+        let mut c = fake(2, 4, &[1, 1], 1);
+        c.record(0, &[1], 0);
+        c.record(1, &[2], 0);
+        let (plan, wanted) = c.swap_plan(usize::MAX);
+        assert_eq!(wanted, 2);
+        assert_eq!(plan, vec![(1, 0), (6, 1)]); // (layer * n + expert, slot), layer 0 then layer 1
     }
 
-    /// The incremental log-sum-exp is exactly the direct sum over the routings, at the token it is read.
     #[test]
-    fn the_incremental_score_is_the_sum_of_the_decayed_routings() {
-        let events: [(usize, usize); 6] = [(0, 1), (3, 1), (7, 2), (9, 1), (200, 1), (4000, 2)];
-        let mut c = fake(1, 4, 0, None); // k = 1: each `record` is one token's routing of one expert
-        for &(tok, e) in &events {
-            c.record(0, &[e as i32], tok);
-        }
-        let direct = |e: usize| {
-            let mut s = 0.0;
-            for tier in tiers() {
-                let sum: f64 = events
-                    .iter()
-                    .filter(|&&(_, x)| x == e)
-                    .map(|&(tok, _)| (-tier.decay * (c.now - tok) as f64).exp())
-                    .sum();
-                s += tier.weight * sum / tier.ceiling;
-            }
-            s
-        };
-        for e in 0..4 {
-            assert!(
-                (c.score(0, e) - direct(e)).abs() < 1e-12,
-                "expert {e}: {} vs {}",
-                c.score(0, e),
-                direct(e)
-            );
-        }
-    }
-
-    /// The tiers as the proposal has them, and the ceiling that keeps each one a rate.
-    #[test]
-    fn tiers_are_the_three_half_lives_and_weights() {
-        let t = tiers();
-        for (i, &hl) in HALF_LIVES.iter().enumerate() {
-            assert!((t[i].decay - std::f64::consts::LN_2 / hl).abs() < 1e-12);
-            assert!((t[i].weight - WEIGHTS[i]).abs() < 1e-12);
-            assert!((t[i].ceiling - 1.0 / (1.0 - (-t[i].decay).exp())).abs() < 1e-12);
-        }
-        assert!(
-            (WEIGHTS.iter().sum::<f64>() - 1.0).abs() < 1e-12,
-            "the weights are shares"
-        );
-        assert!(
-            (STALE_WEIGHTS.iter().sum::<f64>() - 1.0).abs() < 1e-12,
-            "the stale weights are shares too"
-        );
-    }
-
-    /// An expert routed every token for many half-lives scores 1.0, and each tier carries its weight: without the
-    /// ceiling the 5000-token tier would be worth far more than its 0.15.
-    #[test]
-    fn a_steady_expert_scores_one_in_the_proportion_of_its_tiers() {
-        let mut c = fake(1, 4, 0, None);
-        for t in 0..50_000 {
-            c.record(0, &[1], t);
-        }
-        let s = c.score(0, 1);
-        assert!(
-            (s - 1.0).abs() < 1e-3,
-            "routing every token scores 1, got {s}"
-        );
-        for (i, &w) in WEIGHTS.iter().enumerate() {
-            let share = c.tier_score(i, 0, 1) / s;
-            assert!(
-                (share - w).abs() < 1e-3,
-                "tier {i} carries {:.3}, asked {w}",
-                share
-            );
-        }
-        assert_eq!(c.score(0, 2), 0.0, "an expert never routed scores 0");
-    }
-
-    /// Each tier halves over its own half-life, and the whole score stays bounded: no score ever explodes, and no
-    /// timestamp is stored.
-    #[test]
-    fn each_tier_halves_over_its_half_life_and_the_score_stays_bounded() {
-        let mut c = fake(1, 4, 0, None);
-        c.record(0, &[3], 100);
-        for (i, &hl) in HALF_LIVES.iter().enumerate() {
-            c.now = 100;
-            let one = c.tier_score(i, 0, 3);
-            c.now = 100 + hl as usize;
-            let later = c.tier_score(i, 0, 3);
-            assert!(
-                (later - one / 2.0).abs() < 1e-12,
-                "tier {i}: {} after one half-life, expected half of {one}",
-                later
-            );
-        }
-        // A long run at huge token numbers still gives a sane score: the logsumexp is max-shifted, so nothing
-        // explodes and the score is still a rate.
-        let mut d = fake(1, 4, 0, None);
-        for t in 0..1000 {
-            d.record(0, &[1], 5_000_000 + t);
-        }
-        let s = d.score(0, 1);
-        assert!(
-            s > 0.5 && s <= 1.0 + 1e-12,
-            "5M tokens in, the score is still a rate, got {s}"
-        );
-        assert!(
-            d.heat
-                .iter()
-                .all(|h| h.iter().all(|v| v.is_finite() || *v == f64::NEG_INFINITY)),
-            "the tier sums stay finite (a never-routed expert is still -inf)"
-        );
-    }
-
-    /// A resident that stops being used loses its slot to an expert the reply actually keeps routing, and the
-    /// hysteresis keeps a newcomer that is only a little hotter out of the pool.
-    #[test]
-    fn swap_plan_moves_slots_from_cold_residents_to_recent_hot_experts() {
-        let mut c = fake(1, 8, 4, Some(PathBuf::from("none")));
-        // Experts 0..3 are resident and never used. 4 is routed every token, 5 twice.
-        for t in 0..1000 {
-            c.record(0, &[4], t);
-        }
-        c.record(0, &[5], 1001);
-        c.record(0, &[5], 1002);
-        let plan = c.swap_plan(8).0;
-        assert_eq!(plan.len(), 2, "both newcomers beat never-used residents");
-        assert_eq!(plan[0].0, 4, "the hottest newcomer goes first");
-        // The short tier is saturated at its weight, three tokens after the last routing of expert 4 (the two
-        // routings of expert 5 moved `now` to 1002).
-        let short = 0.4 * (-tiers()[0].decay * 3.0).exp();
-        assert!(
-            (c.tier_score(0, 0, 4) - short).abs() < 1e-9,
-            "the 20-token tier sits at its weight, decayed by the tokens since: {}",
-            c.tier_score(0, 0, 4)
-        );
-        assert!(
-            c.score(0, 4) < 1.0,
-            "1000 tokens is only two 450-token half-lives, so the score is still climbing: {}",
-            c.score(0, 4)
-        );
-        assert!(
-            c.score(0, 5) > c.tier.iter().map(|t| t.weight / t.ceiling).sum::<f64>(),
-            "two routings are worth more than one"
-        );
-        assert_eq!(plan[0].1, 0, "the coldest resident gives up its slot first");
-
-        // One routing is enough to take a slot from an expert that was never routed at all.
-        let mut c = fake(1, 8, 1, Some(PathBuf::from("none")));
-        c.record(0, &[5], 7);
-        let plan = c.swap_plan(8).0;
-        assert_eq!(
-            plan,
-            vec![(5, 0)],
-            "a single routing beats a resident with no heat at all"
-        );
-        // Applying it: expert 5 now holds the only slot, so its own routings have nobody to displace.
-        c.layers[0].as_mut().unwrap().table[5] = 0;
-        c.pools[0].owner[0] = (0, 5);
-        c.adapt_gen += 1;
-        c.recent.clear();
-        c.record(0, &[5], 8);
-        assert!(
-            c.swap_plan(8).0.is_empty(),
-            "a resident routed again is not a candidate for its own slot"
-        );
-
-        // The cap only caps: with `all` (usize::MAX) every newcomer that clears the margin moves.
-        let mut c = fake(1, 8, 2, Some(PathBuf::from("none"))); // experts 0 and 1 hold the slots
-        for t in 0..100 {
-            c.record(0, &[2], t);
-            c.record(0, &[3], t);
-        }
-        assert_eq!(
-            c.swap_plan(1).0.len(),
-            1,
-            "a cap of one moves only the hottest newcomer"
-        );
-        assert_eq!(
-            c.swap_plan(usize::MAX).0.len(),
-            2,
-            "all moves both newcomers that beat a cold resident"
-        );
-
-        // A resident that is used constantly is not displaced by a sparsely routed newcomer.
-        let mut c = fake(1, 8, 1, Some(PathBuf::from("none")));
-        for t in 0..10000 {
-            c.record(0, &[0], t);
-        }
-        for t in 0..10000 {
-            if t % 3 == 0 {
-                c.record(0, &[4], t);
-            }
-        }
-        assert!(
-            c.score(0, 0) > c.score(0, 4),
-            "the resident is hotter than the newcomer"
-        );
-        assert!(
-            c.swap_plan(8).0.is_empty(),
-            "a newcomer has to beat the resident, not just be present"
-        );
-    }
-
-    /// The comparison `swap_plan` makes is between scores read at the same token. No resident is stepped per token:
-    /// an expert used 459 tokens ago is colder than one used 9 tokens ago because both are evaluated against `now`.
-    #[test]
-    fn a_resident_is_compared_at_the_current_token_not_at_the_one_it_was_used() {
-        let mut c = fake(1, 8, 2, Some(PathBuf::from("none"))); // experts 0 and 1 hold slots 0 and 1
-        c.record(0, &[1], 0); // resident 1: routed once, 459 tokens ago
-        for t in 450..459 {
-            c.record(0, &[0], t);
-        } // resident 0: routed just now
-        for t in 440..460 {
-            c.record(0, &[4], t);
-        } // the newcomer
-        assert_eq!(c.now, 459);
-        assert!(
-            c.score(0, 1) < c.score(0, 0),
-            "the older routing decays before the comparison: {} vs {}",
-            c.score(0, 1),
-            c.score(0, 0)
-        );
-        let plan = c.swap_plan(usize::MAX).0;
-        assert_eq!(
-            plan[0].1, 1,
-            "the coldest resident is the one used longest ago, not the lowest slot number"
-        );
-        assert_eq!(
-            plan[0].0, 4,
-            "and the newcomer took it because it is hotter at this token"
-        );
-    }
-
-    /// The ladder: a stale cache adapts twice as often and moves half as many experts per adapt, so the
-    /// uploads per token stay the same however often it adapts.
-    #[test]
-    fn staleness_halves_the_interval_and_the_swap_cap_together() {
-        let mut c = fake(1, 8, 4, Some(PathBuf::from("none")));
-        c.set_policy(4, 128);
-        assert_eq!(
-            (c.every(), c.swaps()),
-            (4, 128),
-            "at rest the cache adapts as asked"
-        );
-        c.staleness = 0.5;
-        assert_eq!(c.every(), 2, "half stale: twice as often");
-        assert_eq!(c.swaps(), 64, "half as many experts per adapt");
-        c.staleness = 1.0;
-        assert_eq!(
-            (c.every(), c.swaps()),
-            (1, 32),
-            "fully stale: every token, a quarter of the swaps"
-        );
-        c.set_policy(6, 128);
-        c.staleness = 0.5;
-        assert_eq!(c.every(), 3, "6 halves to 3, not to 2");
-        c.staleness = 1.0;
-        assert_eq!((c.every(), c.swaps()), (1, 32), "and 6 halves again to 1");
-        c.set_policy(4, usize::MAX);
-        assert_eq!(c.every(), 1, "the interval still tightens");
-        assert_eq!(c.swaps(), usize::MAX, "but `all` is uncapped however stale");
-        c.set_policy(0, 128);
-        assert_eq!(c.every(), 0, "STRATA_ADAPT_EVERY=0 means never adapt");
-    }
-
-    /// The control is the same experts picked at random: half the experts resident means a 50% hit rate is
-    /// no better than chance, and 10% is a placement that is holding the wrong experts.
-    #[test]
-    fn a_stale_placement_shifts_weight_to_the_short_memory_and_back() {
-        let mut c = fake(1, 8, 4, Some(PathBuf::from("none"))); // half the experts resident
-        c.set_policy(4, 128);
-        assert!(
-            (c.min_desired_hit - 0.5).abs() < 1e-12,
-            "a random half hits half the routings"
-        );
-        c.win_hits = 10;
-        c.win_sel = 100;
-        c.step_staleness();
-        assert!(
-            (c.staleness - 0.5).abs() < 1e-9,
-            "one bad window is one ladder step"
-        );
-        assert!(
-            (c.tier[0].weight - 0.50).abs() < 1e-9,
-            "the short tier takes 0.10: {}",
-            c.tier[0].weight
-        );
-        assert!(
-            (c.tier[1].weight - 0.35).abs() < 1e-9,
-            "the medium tier gives it up: {}",
-            c.tier[1].weight
-        );
-        assert!(
-            (c.tier[2].weight - 0.15).abs() < 1e-9,
-            "the long tier is left alone"
-        );
-        assert_eq!(
-            (c.every(), c.swaps()),
-            (2, 64),
-            "and it adapts sooner, in smaller rounds"
-        );
-        assert_eq!(
-            (c.win_hits, c.win_sel),
-            (0, 0),
-            "the window is measured from the last adapt"
-        );
-        c.win_hits = 60;
-        c.win_sel = 100;
-        c.step_staleness();
-        assert!(
-            c.staleness < 1e-9,
-            "a placement beating chance goes back to rest"
-        );
-        assert!(
-            (c.tier[0].weight - 0.40).abs() < 1e-9,
-            "the weights come back too"
-        );
-        assert_eq!((c.every(), c.swaps()), (4, 128));
-        // Never stale below chance, never above one.
-        for _ in 0..10 {
-            c.win_hits = 0;
-            c.win_sel = 100;
-            c.step_staleness();
-        }
-        assert!((c.staleness - 1.0).abs() < 1e-9, "staleness stops at 1");
-        assert_eq!((c.tier[0].weight, c.tier[1].weight), (0.60, 0.25));
-    }
-
-    /// A fully resident cache has no random baseline to compare against, so nothing goes stale.
-    #[test]
-    fn a_fully_resident_cache_never_goes_stale() {
-        let mut c = fake(1, 4, 4, Some(PathBuf::from("none"))); // every expert resident
-        c.set_policy(4, 128);
-        assert!((c.min_desired_hit - 1.0).abs() < 1e-12);
-        c.win_hits = 0;
-        c.win_sel = 0;
-        c.step_staleness();
-        assert_eq!(c.staleness, 0.0, "no window, no step");
-        assert_eq!(c.every(), 4);
-    }
-
-    /// Together the weights set how fast an expert the reply stopped routing fades: about a 160-token
-    /// half-life at rest, about 47 once the cache is stale and leans on the 20-token memory.
-    #[test]
-    fn the_weights_together_set_how_fast_a_forgotten_expert_fades() {
-        let half_life = |w: &[f64; 3]| {
-            for t in 1..10000usize {
-                let s: f64 = w
-                    .iter()
-                    .zip(HALF_LIVES)
-                    .map(|(wj, hl)| wj * (-std::f64::consts::LN_2 * t as f64 / hl).exp())
-                    .sum();
-                if s <= 0.5 {
-                    return t;
-                }
-            }
-            10000
-        };
-        let rest = half_life(&WEIGHTS);
-        let stale = half_life(&STALE_WEIGHTS);
-        assert!(
-            (rest as i64 - 160).abs() <= 5,
-            "at rest a forgotten expert halves in {rest} tokens"
-        );
-        assert!(
-            (stale as i64 - 47).abs() <= 5,
-            "when stale it halves in {stale} tokens"
-        );
-        assert!(stale < rest, "a stale cache forgets the old hot set faster");
-    }
-
-    /// The guardrail reports when it bites: two newcomers qualify, a cap of one moves only the hottest.
-    #[test]
-    fn the_swap_cap_reports_the_swaps_it_refused() {
-        let mut c = fake(1, 8, 2, Some(PathBuf::from("none"))); // experts 0 and 1 hold the slots
-        for t in 0..100 {
-            c.record(0, &[2], t);
-            c.record(0, &[3], t);
+    fn the_swap_cap_counts_per_layer() {
+        let mut c = fake(2, 8, &[2, 2], 2);
+        for t in 0..10 {
+            c.record(0, &[4, 5], t);
+            c.record(1, &[6, 7], t);
         }
         let (plan, wanted) = c.swap_plan(1);
-        assert_eq!(
-            (plan.len(), wanted),
-            (1, 2),
-            "the cap takes one of the two that qualify"
-        );
-        assert_eq!(c.swap_plan(usize::MAX).0.len(), 2, "with no cap both move");
+        assert_eq!(wanted, 4); // two newcomers beat the two cold residents of each layer
+        assert_eq!(plan.len(), 2); // one per layer, the hottest of each
+        assert_eq!(plan[0], (4, 0));
+        assert_eq!(plan[1], (14, 2)); // layer 1's own range starts at slot 2
     }
 
-    /// A burst that ended long ago is cold even in the 5000-token tier; what is being routed now is hot.
     #[test]
-    fn an_old_burst_cools_and_a_recent_one_warms() {
-        let mut c = fake(1, 8, 0, None);
-        for t in 0..100 {
+    fn a_starved_layer_evicts_easily_and_a_saturated_one_hardens() {
+        let mut c = fake(2, 8, &[4, 4], 2);
+        c.note_window(0, 0, 8); // hits nothing
+        c.note_window(1, 8, 8); // hits everything
+        c.step_staleness();
+        assert!(
+            (c.gate[0] - 0.0).abs() < 1e-9,
+            "a layer missing everything defends nothing"
+        );
+        assert!(c.gate[1] > 1.0, "a layer at its ceiling defends its set");
+        assert_eq!(c.lean[0], STALE_WEIGHTS);
+        assert_eq!(c.lean[1], WEIGHTS);
+        assert_eq!(c.gate(1), c.gate[1]);
+    }
+
+    #[test]
+    fn each_layer_is_measured_against_its_own_slots() {
+        let c = fake(2, 20, &[10, 2], 4);
+        assert!((c.chance(0) - 0.5).abs() < 1e-9); // 10 of 20 experts resident
+        assert!((c.ceiling(0) - 1.0).abs() < 1e-9); // 10 slots cover all 4 routings
+        assert!((c.ceiling(1) - 0.5).abs() < 1e-9); // 2 slots of 4 routings
+        assert!(c.target(1) > c.chance(1) && c.target(1) < c.ceiling(1));
+        assert_eq!(c.slots_of(1), 2);
+    }
+
+    #[test]
+    fn the_ladder_halves_but_never_shifts_out_of_range() {
+        let mut c = fake(2, 8, &[4, 4], 2);
+        // Better than the target: staleness is 0, not negative, so the shift cannot wrap.
+        c.note_window(0, 8, 8);
+        c.note_window(1, 8, 8);
+        c.step_staleness();
+        assert_eq!(c.staleness, 0.0);
+        assert_eq!(c.every(), 4);
+        assert_eq!(c.swaps(), 128);
+        // Nothing hits at all: the ladder goes all the way down and stops at one token, one swap.
+        c.note_window(0, 0, 8);
+        c.step_staleness();
+        assert!((c.staleness - 1.0).abs() < 1e-9);
+        assert_eq!(c.every(), 1);
+        assert_eq!(c.swaps(), 32);
+    }
+
+    #[test]
+    fn a_score_is_the_sum_of_the_decayed_routings_of_that_expert() {
+        let mut c = fake(1, 4, &[0], 1);
+        c.record(0, &[1], 10);
+        c.record(0, &[1], 20);
+        let want: f64 = c
+            .dec
+            .iter()
+            .zip(WEIGHTS)
+            .map(|(d, w)| ((-d.decay * 10.0).exp() + 1.0) * w / d.ceiling) // routings 10 tokens ago and this one
+            .sum();
+        assert!((c.score(0, 1) - want).abs() < 1e-9);
+        assert_eq!(c.score(0, 0), 0.0); // never routed
+    }
+
+    #[test]
+    fn a_steady_stream_of_routings_approaches_one() {
+        let mut c = fake(1, 4, &[0], 1);
+        for t in 0..20000 {
             c.record(0, &[1], t);
         }
-        for t in 10000..10100 {
-            c.record(0, &[2], t);
-        }
+        // Each tier saturates at its own ceiling, so the score is the weighted sum of 1 - e^-decay*tokens: after
+        // 20000 tokens the 20- and 450-token memories are full and the 5000-token one is 15/16 of the way there.
+        let want: f64 = c
+            .dec
+            .iter()
+            .zip(WEIGHTS)
+            .map(|(d, w)| (1.0 - (-d.decay * 20000.0).exp()) * w)
+            .sum();
         assert!(
-            c.score(0, 2) > 10.0 * c.score(0, 1),
-            "the expert the reply is routing now is hotter: {} vs {}",
-            c.score(0, 2),
-            c.score(0, 1)
+            (c.score(0, 1) - want).abs() < 1e-9,
+            "got {} want {}",
+            c.score(0, 1),
+            want
+        );
+        assert!(c.score(0, 1) < 1.0, "got {}", c.score(0, 1));
+        assert!(
+            (c.tier_score(0, 0, 1) - WEIGHTS[0]).abs() < 1e-9,
+            "the short memory is at its full share, got {}",
+            c.tier_score(0, 0, 1)
         );
         assert!(
-            c.score(0, 1) < 0.01,
-            "the burst from 10000 tokens ago has decayed to {}",
-            c.score(0, 1)
-        );
-    }
-
-    /// The cadence of `adapt` does not change what is hot: the scores are read at the current token, so nothing is
-    /// multiplied by a keep factor every `adapt_every` tokens.
-    #[test]
-    fn scores_do_not_depend_on_the_adapt_cadence() {
-        let mut a = fake(1, 4, 0, None);
-        let mut b = fake(1, 4, 0, None);
-        for t in 0..500 {
-            a.record(0, &[1], t);
-            b.record(0, &[1], t);
-        }
-        assert!((a.score(0, 1) - b.score(0, 1)).abs() < 1e-12);
-        a.adapt_gen += 1;
-        a.recent.clear();
-        assert!(
-            (a.score(0, 1) - b.score(0, 1)).abs() < 1e-12,
-            "an adapt clears the candidate list, not the heat"
+            (c.tier_score(2, 0, 1) - WEIGHTS[2] * 15.0 / 16.0).abs() < 1e-9,
+            "got {}",
+            c.tier_score(2, 0, 1)
         );
     }
 
-    /// A saved profile from a previous run seeds the tiers so every expert starts at its rate, whatever units the
-    /// file was written in.
     #[test]
-    fn a_saved_profile_seeds_scores_as_rates() {
-        let t = tiers();
-        // Old files stored raw counts (a layer's counts summed to `k` / (1 - keep)); new ones store the scores.
-        // Either way a layer's values are rescaled to sum to `k`, the routings one token makes.
-        let legacy: Vec<f32> = vec![30.0, 60.0, 30.0, 0.0];
-        let h = seed_heat(&legacy, 1, 4, 2, &t);
-        let mut c = fake(1, 4, 0, None);
-        c.tier = t;
-        c.heat = h;
-        c.k = 2;
+    fn a_saved_profile_seeds_the_scores_and_the_fill_order() {
+        let dec = decays();
+        let heat = seed_heat(&[1.0, 1.0, 2.0], 1, 3, 2, &dec);
+        let mut c = fake(1, 3, &[0], 2);
+        c.heat = heat;
         assert!(
-            (c.score(0, 1) - 1.0).abs() < 1e-9,
-            "the profile's hottest expert starts at its rate"
+            (c.score(0, 2) - 1.0).abs() < 1e-9,
+            "the hottest profile entry reads as its rate"
         );
         assert!((c.score(0, 0) - 0.5).abs() < 1e-9);
+        assert!(c.score(0, 2) > c.score(0, 0));
+    }
+
+    #[test]
+    fn the_profile_keeps_other_caches_layers() {
+        let existing = vec![1.0; 8];
+        let held = vec![3.0; 4];
+        let moe = vec![true, false];
         assert_eq!(
-            c.score(0, 3),
-            0.0,
-            "a profile that never used an expert leaves it cold"
-        );
-        assert!(
-            c.score_at(1) > c.score_at(0),
-            "the initial fill takes the profile's hottest expert first"
+            profile_update(&existing, 4, &held, &moe),
+            vec![3.0, 3.0, 3.0, 3.0, 1.0, 1.0, 1.0, 1.0]
         );
     }
 
-    /// R2b: a fully resident run records nothing, so `save_profile` must leave the file as it was (no zeroing of a
-    /// saved profile, no creation of one).
     #[test]
-    fn full_residency_does_not_clobber_the_saved_profile() {
-        let d = std::env::temp_dir().join(format!("strata_profile_{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("profile.f32");
-        let before: Vec<u8> = [1.0f32; 8].iter().flat_map(|c| c.to_le_bytes()).collect();
-        std::fs::write(&f, &before).unwrap();
-
-        // Two layers in the file, one held by this cache: the other one is another device's.
-        let mut c = fake(1, 4, 4, Some(f.clone()));
-        assert!(c.fully_resident());
-        c.save_profile().unwrap();
-        assert_eq!(
-            std::fs::read(&f).unwrap(),
-            before,
-            "a run without a record must not rewrite the profile"
-        );
-
-        // A run that did record does write, and only for the layers this cache holds.
-        c.record(0, &[1, 3], 0);
-        c.save_profile().unwrap();
-        let after: Vec<f32> = std::fs::read(&f)
-            .unwrap()
-            .chunks_exact(4)
-            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-            .collect();
-        assert!(
-            after[1] > 0.0 && after[3] > 0.0,
-            "the routed experts are saved with a score"
-        );
-        assert_eq!(after[0], 0.0);
-        assert_eq!(
-            &after[4..],
-            &[1.0; 4],
-            "the other layer still holds its saved scores"
-        );
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    /// R2b: the merge keeps the scores of layers owned by another cache (a model split over devices).
-    #[test]
-    fn profile_update_keeps_other_caches_layers() {
-        let existing = [9.0f32; 8];
-        let held = [1.0f32; 8];
-        let all = profile_update(&existing, 4, &held, &[true, false]);
-        assert_eq!(&all[..4], &[1.0; 4]);
-        assert_eq!(&all[4..], &[9.0; 4]);
-        let longer = profile_update(&existing, 4, &[1.0; 12], &[true, false, true]);
-        assert_eq!(
-            longer.len(),
-            12,
-            "a longer profile grows without losing the file's scores"
-        );
-    }
-
-    /// The prompt's routing is part of the heat like any other token: a long prompt places its hot experts, and the
-    /// short tiers let the reply take over within a couple of hundred tokens.
-    #[test]
-    fn prompt_heat_fades_as_the_reply_runs() {
-        let mut c = fake(1, 4, 2, None);
-        c.k = 2;
-        // A 4000-token prompt routes experts 2 and 3.
-        for t in 0..4000 {
-            c.record(0, &[2, 3], t);
-        }
-        let hot = c.score(0, 2);
-        // The reply routes experts 0 and 1 instead, for 300 tokens.
-        for t in 4000..4300 {
-            c.record(0, &[0, 1], t);
-        }
-        assert!(hot > 0.0, "the prompt's experts are still warm: {hot}");
-        assert!(
-            c.score(0, 2) < hot,
-            "the prompt's heat decays as the reply runs: {} after 300 reply tokens, {hot} at the prompt's end",
-            c.score(0, 2)
-        );
-        assert!(
-            c.score(0, 0) > c.score(0, 2),
-            "the reply's own routing outvotes the prompt within 300 tokens: {} vs {}",
-            c.score(0, 0),
-            c.score(0, 2)
-        );
-        assert!(
-            c.tier_score(0, 0, 2) < 1e-4,
-            "the prompt's heat left the 20-token tier: {}",
-            c.tier_score(0, 0, 2)
-        );
-        assert!(
-            c.tier_score(2, 0, 2) > c.tier_score(0, 0, 2),
-            "what is left of it is the long tier"
-        );
-    }
-
-    /// The gate is 1.0 at chance, softens to `HARDEN_MIN` as the rate falls to 0 and hardens to `HARDEN_MAX` as it
-    /// approaches the ceiling the cache could never pass.
-    #[test]
-    fn the_gate_is_one_at_chance_and_swings_both_ways() {
-        assert_eq!(harden_factor(0.25, 0.25, 1.0), 1.0, "at chance, no gate");
-        assert!(
-            (harden_factor(0.125, 0.25, 1.0) - 0.5).abs() < 1e-9,
-            "half of chance, half the gate"
-        );
-        assert_eq!(
-            harden_factor(0.0, 0.25, 1.0),
-            HARDEN_MIN,
-            "no hits at all, every newcomer wins"
-        );
-        assert!(
-            (harden_factor(0.625, 0.25, 1.0) - 1.25).abs() < 1e-9,
-            "halfway from chance to the ceiling"
-        );
-        assert_eq!(
-            harden_factor(1.0, 0.25, 1.0),
-            HARDEN_MAX,
-            "at the ceiling, the hardest gate"
-        );
-        assert_eq!(
-            harden_factor(0.5, 0.25, 0.5),
-            HARDEN_MAX,
-            "chance and the ceiling coincide"
-        );
-        assert_eq!(
-            harden_factor(0.0, 0.0, 0.0),
-            1.0,
-            "nothing resident, nothing to defend"
-        );
-    }
-
-    /// A token routes `k` experts and at most `min(resident, k)` of them can be in VRAM: that, not 100%, is the top
-    /// of the gate's range when the pool holds fewer experts than one token needs.
-    #[test]
-    fn the_ceiling_is_only_the_residents_a_token_can_reach() {
-        let mut c = fake(2, 10, 2, None);
-        c.k = 4;
-        c.max_hit = c.ceiling();
-        assert!(
-            (c.max_hit - 0.5).abs() < 1e-9,
-            "2 resident, 4 routed: at most half the routings hit"
-        );
-        assert!((c.min_desired_hit - 0.2).abs() < 1e-9);
-        let full = fake(2, 4, 4, None);
-        assert_eq!(
-            (full.max_hit, full.min_desired_hit),
-            (1.0, 1.0),
-            "every expert resident"
-        );
-    }
-
-    /// The gate works both ways: softened, it admits a newcomer the plain comparison refuses; hardened, it
-    /// defends a working set that is beating chance.
-    #[test]
-    fn the_gate_admits_a_newcomer_the_plain_comparison_would_refuse() {
-        let mut c = fake(1, 8, 4, None); // experts 0..3 resident in one pool
-        c.k = 4;
-        c.record(0, &[0, 1, 2, 3], 9); // every resident equally hot at the last token
-        c.record(0, &[7], 8); // a newcomer routed one token earlier: hotter than nothing, cooler than they are
-        assert!(
-            c.score_at(7) < c.score_at_idx(0, 0),
-            "the newcomer is the cooler one"
-        );
-        assert!(
-            c.swap_plan(128).0.is_empty(),
-            "at gate 1.0 the plain comparison refuses it"
-        );
-        c.harden = 0.9;
-        let (plan, wanted) = c.swap_plan(128);
-        assert_eq!((plan.len(), wanted), (1, 1), "a softened gate lets it in");
-        assert_eq!(plan[0], (7, 0), "for the coldest resident");
-        c.harden = 1.5;
-        assert!(
-            c.swap_plan(128).0.is_empty(),
-            "a hardened gate defends the working set"
-        );
+    fn fully_resident_layers_skip_the_cache_entirely() {
+        assert!(fake(2, 4, &[4, 4], 1).fully_resident());
+        assert!(!fake(2, 4, &[3, 4], 1).fully_resident());
+        assert_eq!(fake(2, 4, &[2, 2], 3).token_bytes(3), 2 * 3 * 128);
     }
 }

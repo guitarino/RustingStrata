@@ -3174,6 +3174,10 @@ impl<'a> GpuModel<'a> {
         // (R2). The routing counters keep the head's share of the hit rate.
         if fast {
             self.hits += c.n_expert_used * nt;
+            // The head's layer has a quota of its own in the pool, so its window fills too.
+            if let Some(cache) = self.cache.as_mut() {
+                cache.note_window(c.n_layer, c.n_expert_used * nt, c.n_expert_used * nt);
+            }
         } else if let Some(cache) = self.cache.as_mut() {
             // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
             let r = h.worker.as_mut().unwrap().routing(c.n_layer);
@@ -3181,6 +3185,7 @@ impl<'a> GpuModel<'a> {
             let (hits, misses) = tally(&r);
             self.hits += hits;
             self.misses += misses;
+            cache.note_window(c.n_layer, hits, r.len());
             debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
             cache.record(c.n_layer, &r.iter().map(|x| x.0).collect::<Vec<_>>(), h.pos - nt);
         }
@@ -3836,7 +3841,7 @@ impl<'a> GpuModel<'a> {
                     self.hits += k * nt;
                     // The window still fills, so the status line reads 100% against a 100% control rather than
                     // saying nothing.
-                    cache.note_window(k * nt, k * nt);
+                    cache.note_window(il, k * nt, k * nt);
                     continue;
                 }
                 let r = w.routing(il);
@@ -3844,7 +3849,7 @@ impl<'a> GpuModel<'a> {
                 let (hits, misses) = tally(&r);
                 self.hits += hits;
                 self.misses += misses;
-                cache.note_window(hits, r.len());
+                cache.note_window(il, hits, r.len());
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
                 cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>(), count - nt);
             }

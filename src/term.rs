@@ -115,7 +115,7 @@ pub fn live(decode: bool) {
             let (p, d, now) = (PREFILLED.load(Relaxed), DECODED.load(Relaxed), Instant::now());
             let run = RUN.lock().unwrap_or_else(|e| e.into_inner()).1;
             if let Some((t0, p0, d0, tp)) = run {
-                if let Some(l) = speed_line(p - p0, d - d0, p - last_p.max(p0), d - last_d.max(d0), (tp - t0).as_secs_f64(), (now - at).as_secs_f64(), LIVE_DECODE.load(Relaxed), "") {
+                if let Some(l) = speed_line(p - p0, d - d0, p - last_p.max(p0), d - last_d.max(d0), (tp - t0).as_secs_f64(), (now - at).as_secs_f64(), LIVE_DECODE.load(Relaxed)) {
                     crate::say!("{l}");
                 }
             }
@@ -125,11 +125,10 @@ pub fn live(decode: bool) {
 }
 
 /// The speed line from the tokens of this run (`dp`, `dd`), those since the last line (`np`, `nd`), the seconds the
-/// prompt tokens took, the seconds since the last line and the expert-cache note of [`expert_line`]. None when
-/// nothing ran.
-fn speed_line(dp: usize, dd: usize, np: usize, nd: usize, prefill_s: f64, window_s: f64, decode: bool, expert: &str) -> Option<String> {
+/// prompt tokens took and the seconds since the last line. None when nothing ran.
+fn speed_line(dp: usize, dd: usize, np: usize, nd: usize, prefill_s: f64, window_s: f64, decode: bool) -> Option<String> {
     if dd > 0 {
-        return (decode && nd > 0).then(|| format!("decode: {:.1} tok/s, {dd} tok{expert}", nd as f64 / window_s.max(1e-9)));
+        return (decode && nd > 0).then(|| format!("decode: {:.1} tok/s, {dd} tok", nd as f64 / window_s.max(1e-9)));
     }
     (np > 0).then(|| format!("prefill: {:.1} tok/s, {dp} tok", dp as f64 / prefill_s.max(1e-9)))
 }
@@ -194,11 +193,11 @@ mod tests {
     fn clock_and_speed_lines() {
         let c = clock();
         assert!(c.len() == 10 && c.starts_with('[') && c.ends_with(']') && c.as_bytes()[3] == b':', "{c}");
-        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0, true, ""), None);
-        assert_eq!(speed_line(1000, 0, 500, 0, 4.0, 2.0, true, "").as_deref(), Some("prefill: 250.0 tok/s, 1000 tok"));
+        assert_eq!(speed_line(0, 0, 0, 0, 0.0, 2.0, true), None);
+        assert_eq!(speed_line(1000, 0, 500, 0, 4.0, 2.0, true).as_deref(), Some("prefill: 250.0 tok/s, 1000 tok"));
         // A prompt chunk still running: no new prompt tokens, no line.
-        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0, true, ""), None);
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true, "").as_deref(), Some("decode: 15.0 tok/s, 40 tok"));
-        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false, ""), None);
+        assert_eq!(speed_line(1000, 0, 0, 0, 4.0, 2.0, true), None);
+        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, true).as_deref(), Some("decode: 15.0 tok/s, 40 tok"));
+        assert_eq!(speed_line(1000, 40, 0, 30, 4.0, 2.0, false), None);
     }
 }

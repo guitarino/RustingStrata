@@ -26,6 +26,7 @@ pub mod hip;
 pub mod gpu_model;
 pub mod cpu_moe;
 pub mod expert_cache;
+// `expert_cache_old` is the previous implementation, kept for comparison; it is not compiled.
 pub mod cpu_worker;
 pub mod serve;
 pub mod chat;
