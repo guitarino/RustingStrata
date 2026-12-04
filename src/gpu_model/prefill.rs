@@ -373,9 +373,12 @@ impl GpuModel<'_> {
         // Hyper-connection / mHC models: TMAX tokens per forward (prompts too short for the chunked GEMM prefill).
         if self.m.cfg.hc_n > 0 || self.m.cfg.mhc_streams > 0 {
             // The draft head's entry for a token pairs it with the stack of the token before: row 0 of `x` at the
-            // start (as below), then the rows of the chunk.
+            // start (as below), then the rows of the chunk. A custom loop steps one token at a time: in a batched
+            // forward every token of the chunk would run the loop together, so token t's run r would attend to its
+            // predecessors' run r K/V rather than their final-run K/V, making the result depend on the chunk layout.
+            let per = if self.m.custom_loop.is_some() { 1 } else { self.tmax() };
             let mut last = 0;
-            for ch in tokens.chunks(self.tmax()) {
+            for ch in tokens.chunks(per) {
                 let fill = self.mtp_synced();
                 if fill && self.pos > 0 { let r = self.row_ptr(last); self.mtp_run(&ch[..1], r, false)?; }
                 logits = self.verify(ch)?.pop().unwrap();

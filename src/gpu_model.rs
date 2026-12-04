@@ -1019,7 +1019,7 @@ impl<'a> GpuModel<'a> {
                     head_norm: if c.hc_n > 0 { None } else { Some(lt(il, "nextn.shared_head_norm.weight")?) },
                     hc_head: if c.hc_n > 0 { Some(hc_read(&format!("blk.{il}.nextn.hc_head_"))?) } else { None },
                     // A dense head never raises the worker's mailbox: a worker there would wait on it forever (#141).
-                    worker: if c.is_moe_layer(c.n_layer) { Some(CpuWorker::new(m, &*gpu, vec![c.n_layer])?) } else { None },
+                    worker: if c.is_moe_layer(c.n_layer) { Some(CpuWorker::new(m, &*gpu, vec![c.n_layer], 0)?) } else { None },
                     step_buf: gpu.zeros::<i32>(2 * TMAX)?,
                     emb: gpu.zeros::<f32>(TMAX * c.n_embd)?,
                     eh: gpu.zeros::<f32>(TMAX * 2 * hcn * c.n_embd)?,
@@ -1188,7 +1188,10 @@ impl<'a> GpuModel<'a> {
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
-        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
+        // The custom loop's extra runs each handshake in their own mailbox slot, so the worker gets one slot per
+        // extra run on top of the base request.
+        let worker_runs = m.custom_loop.as_ref().map_or(0, |cl| cl.times.saturating_sub(1));
+        let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers, worker_runs)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
         // where the small L2 cache causes prefetching to evict active lines and hurt decode throughput.
         let want_prefetch = std::env::var("STRATA_MOE_PREFETCH").is_ok_and(|v| v != "0");
@@ -2254,14 +2257,15 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
-            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il), true, 0)?;
             // Custom loop (CUSTOM_LOOP_LAYERS): the extra runs feed the layer's output back into its input. The
             // kv_store of every run writes the same position (step[0] never changes), so the cache keeps one
             // entry per token, the last run's. A looped MoE layer with a CPU worker handshakes under its own seq
-            // per run (the bumped step buffer of `put_steps`), so each combine waits for its own answer.
+            // per run (the bumped step buffer of `put_steps`) and in its own mailbox slot (the `run` index of
+            // `layer`), so each combine waits for its own answer.
             for r in 1..=self.m.custom_loop.as_ref().map_or(0, |cl| cl.extra_runs(il)) {
                 let st = if self.worker.is_some() && c.is_moe_layer(il) { self.loop_steps[r - 1].addr() } else { step };
-                res = self.layer(il, l, x, st, self.worker.as_ref(), nt, res, gq, false)?;
+                res = self.layer(il, l, x, st, self.worker.as_ref(), nt, res, gq, false, false, r)?;
             }
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
@@ -3358,7 +3362,7 @@ impl<'a> GpuModel<'a> {
                 self.mv(h.eh_proj.as_ref().unwrap(), eo, e2, x + so, d, nt)?;
             }
         }
-        let res = self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), h.worker.as_ref(), nt, 0, gq, resume)?;
+        let res = self.layer(c.n_layer, &h.layer, x, h.step_buf.addr(), h.worker.as_ref(), nt, 0, gq, resume, true, 0)?;
         if res != 0 { g.add(x, res, nt * ne)?; }
         if head {
             let last = x + 4 * ((nt - 1) * d) as u64;
@@ -3388,7 +3392,7 @@ impl<'a> GpuModel<'a> {
     /// One layer on x, after adding `res` (the previous layer's pending FFN output, or 0) to it. Returns this
     /// layer's pending FFN output (a dense FFN's, added by the next norm) or 0. `resume`: only the MoE down GEMV and
     /// combine onward, after a combine that gave up waiting for the CPU worker (see `finish`).
-    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool) -> anyhow::Result<u64> {
+    fn layer(&self, il: usize, l: &Layer, x: u64, step: u64, worker: Option<&CpuWorker>, nt: usize, res: u64, gq: i32, resume: bool, ple: bool, run: usize) -> anyhow::Result<u64> {
         let c = &self.m.cfg;
         let (g, eps, ne) = (&self.gpu, c.eps, c.n_embd);
         let p = |n: &str| self.bufs[n].addr();
@@ -3427,7 +3431,9 @@ impl<'a> GpuModel<'a> {
         let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
         if !resume {
             let ha = self.hc_at();
-            if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; }
+            // The custom loop re-runs this layer with its own output: PLE already added the per-layer n-gram
+            // embedding on the first run (and it advances the PLE history), so the extra runs skip it.
+            if ple { if let Some(pl) = &l.ple { self.ple(pl, x, step, nt, &ha)?; } }
             if let Some((mk, mhc_a, _)) = &l.mhc {
                 let s = c.mhc_streams;
                 let d = s * ne;
@@ -3717,7 +3723,10 @@ impl<'a> GpuModel<'a> {
                     let fast = cache.fully_resident() && g.moe_mailbox_optional();
                     debug_assert!(!fast || (0..c.n_expert).all(|e| cache.slot(il, e) >= 0),
                         "the fast path needs every expert of layer {il} in VRAM");
-                    let mb = if fast { 0 } else { w.dev + (4 * il * w.layout.stride) as u64 };
+                    // The layer's mailbox slot for this run: the base slot for the base request, the run's own
+                    // slot for a custom-loop extra run (run r at `il * region + r * stride`), so no two requests
+                    // of the layer ever share request words (see cpu_worker).
+                    let mb = if fast { 0 } else { w.dev + (4 * (il * w.region + run * w.layout.stride)) as u64 };
                     if !fast { self.mailbox_writes.set(self.mailbox_writes.get() + 1); }
                     // The previous token's routing of this layer, for the next token's prefetch (R3a).
                     let pid = self.pids.as_ref().map_or(0, |b| b.addr() + (4 * k * il) as u64);

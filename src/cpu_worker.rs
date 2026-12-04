@@ -39,9 +39,14 @@ impl Mailbox {
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
-    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
+    /// Device address of the mailboxes (layer `il`'s base slot at `dev + 4 * il * region`).
     pub dev: u64,
     pub layout: Mailbox,
+    /// Words between two layers' mailbox regions: `(runs + 1) * layout.stride`. Each layer owns its base slot plus
+    /// one slot per custom-loop extra run (run r at `il * region + r * layout.stride`), so no two requests of a
+    /// layer ever share request words.
+    pub region: usize,
+    runs: usize,
     seq: u32,
     layers: Vec<usize>,
     tx: Option<mpsc::Sender<u32>>,
@@ -51,11 +56,13 @@ pub struct CpuWorker {
 }
 
 impl CpuWorker {
-    /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
-    pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+    /// Mailboxes cover layers up to the largest of `moe_layers`, `runs` extra slots per layer (the custom loop's
+    /// extra runs, 0 without it). Safety: `m` must outlive the worker (it is joined on drop).
+    pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>, runs: usize) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
         let layout = Mailbox::new(c.n_expert_used, c.n_embd);
-        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let region = (runs + 1) * layout.stride;
+        let len = region * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
 
@@ -80,15 +87,23 @@ impl CpuWorker {
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
-                    let b = il * lay.stride;
+                    // Layer `il` owns `runs + 1` mailbox slots: the base request in slot 0 and each custom-loop
+                    // extra run in its own slot (run r at `b + r * lay.stride`). Keeping every request's words to
+                    // itself is what makes `wait_req`'s "a newer seq means the GPU moved on" check sound: a slot's
+                    // words then only ever carry that request's own seqs, one apart per token. Sharing one slot
+                    // would leave a bumped run's `seq + VSEQ_RUN * r` behind, which reads as newer than every
+                    // later request of the layer -- the next token's base request and its first run -- so the
+                    // worker would skip serving requests the combines are waiting on and deadlock them.
+                    let b = il * region;
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
                     // next token, so it did not wait for this one). Waiting for the old seq would hang.
                     let req = || unsafe { at(REQ).read_volatile() };
                     let skip = || unsafe { at(SKIP).read_volatile() };
-                    // Answer one request of the layer with the given seq: the missed experts of the mailbox's
-                    // current routing, then DONE = that seq (the layer's combine waits for exactly this value).
-                    let serve = |seq_val: u32| {
+                    // Answer one request in the mailbox slot at word `b` with the given seq: the missed experts of
+                    // the slot's current routing, then DONE = that seq (the slot's combine waits for exactly this).
+                    let serve = |b: usize, seq_val: u32| {
+                        let at = |o: usize| (w(b + o)) as *mut u32;
                         // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
                         // acquire fence (no instruction on x86) would not keep them after the REQ load.
                         fence(Ordering::SeqCst);
@@ -148,21 +163,25 @@ impl CpuWorker {
                         bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     };
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
-                    if r == seq { serve(seq); }
-                    // Custom loop (CUSTOM_LOOP_LAYERS): each extra run of a looped layer requests with
-                    // seq + VSEQ_RUN * run (see gpu_model::forward), so every run's combine waits for its own
-                    // answer. The runs come in order, each only after the previous run's combine went through.
+                    if r == seq { serve(b, seq); }
+                    // Custom loop (CUSTOM_LOOP_LAYERS): each extra run of a looped layer requests in its own slot
+                    // (run r at b + r * lay.stride) with seq + VSEQ_RUN * run (see gpu_model::forward), so every
+                    // run's combine waits for its own answer. The runs come in order, each only after the previous
+                    // run's combine went through.
                     if let Some(cl) = &m.custom_loop {
                         for run in 1..=cl.extra_runs(il) {
                             let v = seq.wrapping_add(crate::custom_loop::VSEQ_RUN * run as u32);
+                            let br = b + run * lay.stride;
+                            let req = || unsafe { ((w(br + REQ)) as *mut u32).read_volatile() };
+                            let skip = || unsafe { ((w(br + SKIP)) as *mut u32).read_volatile() };
                             let Some(rv) = wait_req_hot(v, req, skip, &st) else { return };
-                            if rv == v { serve(v); }
+                            if rv == v { serve(br, v); }
                         }
                     }
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, region, runs, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -174,7 +193,7 @@ impl CpuWorker {
 
     /// Routing of layer `il` from the last finished request, all its tokens: (expert id, routed weight, slot or -1).
     pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
-        let b = il * self.layout.stride;
+        let b = il * self.region;
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
         // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
@@ -185,18 +204,21 @@ impl CpuWorker {
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
     pub fn stalled_layer(&self) -> Option<usize> {
-        self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)
+        self.layers.iter().copied().find(|&il| (0..=self.runs).any(|r| unsafe {
+            (self.host as *const u32).add(il * self.region + r * self.layout.stride + VERDICT).read_volatile() } == 2))
     }
 
     /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
     /// combine can run again.
     pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
-        let at = |o: usize| unsafe { (self.host as *mut u32).add(il * self.layout.stride + o) };
+        let base = il * self.region;
+        let at = |o: usize| unsafe { (self.host as *mut u32).add(base + o) };
         while unsafe { at(DONE).read_volatile() } != self.seq {
             anyhow::ensure!(!self.thread.as_ref().is_some_and(|t| t.is_finished()), "the CPU expert worker stopped");
             std::thread::sleep(Duration::from_micros(50));
         }
-        unsafe { at(VERDICT).write_volatile(0) };
+        // Reopen every slot of the layer: the combine that gave up may have been any of its runs.
+        for r in 0..=self.runs { unsafe { (self.host as *mut u32).add(base + r * self.layout.stride + VERDICT).write_volatile(0) }; }
         fence(Ordering::SeqCst);
         Ok(())
     }

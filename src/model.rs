@@ -442,13 +442,12 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        // Custom layer looping (CUSTOM_LOOP_LAYERS / CUSTOM_LOOP_TIMES): the hyper-connection and mHC forwards
-        // restructure the residual between layers and have no place to feed a layer's output back into itself.
+        // Custom layer looping (CUSTOM_LOOP_LAYERS / CUSTOM_LOOP_TIMES): the mHC forward routes the residual through
+        // a per-layer stream mixing that has no place to feed a layer's output back into itself.
         let custom_loop = CustomLoop::from_env(cfg.n_layer)?;
         if let Some(cl) = &custom_loop {
-            anyhow::ensure!(cfg.hc_n == 0 && cfg.mhc_streams == 0,
-                "CUSTOM_LOOP_LAYERS does not support hyper-connection or mHC models (hc_n {}, mhc_streams {})",
-                cfg.hc_n, cfg.mhc_streams);
+            anyhow::ensure!(cfg.mhc_streams == 0,
+                "CUSTOM_LOOP_LAYERS does not support mHC models (mhc_streams {})", cfg.mhc_streams);
             crate::say!("note: custom loop: {}", cl.describe());
         }
         let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, custom_loop, lora_rt: HashMap::new() };
@@ -696,15 +695,24 @@ impl<'a> Model<'a> {
         let mut r = x.repeat(c.hc_n);
         let emb = self.ple_embed(&mut st.ple_prev, token);
         for il in 0..c.n_layer {
+            // PLE adds the per-layer n-gram embedding to the stack once per token: it advances the PLE history, so
+            // the custom loop's extra runs must not repeat it.
             if self.w.layer(il, "ple_key.weight").is_ok() { self.ple(il, &mut r, &emb, &mut st.ple_hist); }
-            let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
-            let mix = match &mut st.layers[il] {
-                LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
-            };
-            Self::hc_write(&mut r, &mix, &inj);
-            let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
-            Self::hc_write(&mut r, &self.moe(il, &h), &inj);
+            // Custom loop: the layer's output feeds back into the stack it was read from. The KV cache is
+            // append-only, so each extra run's entries are truncated back first: one entry per position remains,
+            // the last run's.
+            let saved = kv_lens(&st.layers[il]);
+            for run in 0..=self.custom_loop.as_ref().map_or(0, |cl| cl.extra_runs(il)) {
+                if run > 0 { kv_restore(&mut st.layers[il], saved); }
+                let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
+                let mix = match &mut st.layers[il] {
+                    LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
+                    LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
+                };
+                Self::hc_write(&mut r, &mix, &inj);
+                let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
+                Self::hc_write(&mut r, &self.moe(il, &h), &inj);
+            }
         }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
