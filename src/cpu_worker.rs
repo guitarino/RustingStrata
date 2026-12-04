@@ -86,65 +86,79 @@ impl CpuWorker {
                     // next token, so it did not wait for this one). Waiting for the old seq would hang.
                     let req = || unsafe { at(REQ).read_volatile() };
                     let skip = || unsafe { at(SKIP).read_volatile() };
-                    let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
-                    if r != seq { continue; }
-                    // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
-                    // acquire fence (no instruction on x86) would not keep them after the REQ load.
-                    fence(Ordering::SeqCst);
-                    let t0 = Instant::now();
-                    let rd = |o: usize| unsafe { at(o).read_volatile() };
-                    let nt = (rd(NTOK) as usize).clamp(1, TMAX);
-                    let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
-                    // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
-                    // uncached read (~130 us for one activation).
-                    let mut v = vec![0u32; (3 * kt).next_multiple_of(4)];
-                    unsafe { read_wc(at(IDS), &mut v) };
-                    let missed: Vec<usize> = (0..kt).filter(|&j| (v[2 * kt + j] as i32) < 0).map(|j| v[j] as usize).collect();
-                    if !missed.is_empty() {
-                        // Gate and up first: they are read first.
-                        pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
-                            .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect());
-                    }
-                    if nt > 1 {
-                        // A verify batch: one pass over each missed expert's weights for all of its tokens.
-                        let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
-                        for t in 0..nt {
-                            let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
-                                .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                            if sel.is_empty() { continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
-                            sels.push(sel);
-                            rows.push(t);
+                    // Answer one request of the layer with the given seq: the missed experts of the mailbox's
+                    // current routing, then DONE = that seq (the layer's combine waits for exactly this value).
+                    let serve = |seq_val: u32| {
+                        // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
+                        // acquire fence (no instruction on x86) would not keep them after the REQ load.
+                        fence(Ordering::SeqCst);
+                        let t0 = Instant::now();
+                        let rd = |o: usize| unsafe { at(o).read_volatile() };
+                        let nt = (rd(NTOK) as usize).clamp(1, TMAX);
+                        let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
+                        // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
+                        // uncached read (~130 us for one activation).
+                        let mut v = vec![0u32; (3 * kt).next_multiple_of(4)];
+                        unsafe { read_wc(at(IDS), &mut v) };
+                        let missed: Vec<usize> = (0..kt).filter(|&j| (v[2 * kt + j] as i32) < 0).map(|j| v[j] as usize).collect();
+                        if !missed.is_empty() {
+                            // Gate and up first: they are read first.
+                            pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
+                                .filter_map(|s| m.w.layer(il, s).ok())
+                                .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
+                                .collect());
                         }
-                        if !hs.is_empty() {
-                            let ys = crate::cpu_moe::experts_multi(m, il, &hs, &sels);
-                            for (y, &t) in ys.iter().zip(&rows) {
+                        if nt > 1 {
+                            // A verify batch: one pass over each missed expert's weights for all of its tokens.
+                            let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+                            for t in 0..nt {
+                                let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
+                                    .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
+                                if sel.is_empty() { continue; }
+                                let mut h = vec![0u32; n];
+                                unsafe { read_wc(at(lay.h + t * n), &mut h) };
+                                hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
+                                sels.push(sel);
+                                rows.push(t);
+                            }
+                            if !hs.is_empty() {
+                                let ys = crate::cpu_moe::experts_multi(m, il, &hs, &sels);
+                                for (y, &t) in ys.iter().zip(&rows) {
+                                    unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                                }
+                            }
+                        } else {
+                            for t in 0..nt {
+                                let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
+                                    .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
+                                if sel.is_empty() { continue; }
+                                let mut h = vec![0u32; n];
+                                unsafe { read_wc(at(lay.h + t * n), &mut h) };
+                                let h: Vec<f32> = h.into_iter().map(f32::from_bits).collect();
+                                let y = crate::cpu_moe::experts(m, il, &h, &sel);
                                 unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
                             }
                         }
-                    } else {
-                        for t in 0..nt {
-                            let sel: Vec<(usize, f32)> = (t * k..(t + 1) * k).filter(|&j| (v[2 * kt + j] as i32) < 0)
-                                .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-                            if sel.is_empty() { continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            let h: Vec<f32> = h.into_iter().map(f32::from_bits).collect();
-                            let y = crate::cpu_moe::experts(m, il, &h, &sel);
-                            unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
+                        // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
+                        // mailbox through the BAR): y before DONE, and DONE out now.
+                        if let Some(d) = delay { if (seq_val as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
+                        fence(Ordering::SeqCst);
+                        unsafe { at(DONE).write_volatile(seq_val) };
+                        fence(Ordering::SeqCst);
+                        bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    };
+                    let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
+                    if r == seq { serve(seq); }
+                    // Custom loop (CUSTOM_LOOP_LAYERS): each extra run of a looped layer requests with
+                    // seq + VSEQ_RUN * run (see gpu_model::forward), so every run's combine waits for its own
+                    // answer. The runs come in order, each only after the previous run's combine went through.
+                    if let Some(cl) = &m.custom_loop {
+                        for run in 1..=cl.extra_runs(il) {
+                            let v = seq.wrapping_add(crate::custom_loop::VSEQ_RUN * run as u32);
+                            let Some(rv) = wait_req_hot(v, req, skip, &st) else { return };
+                            if rv == v { serve(v); }
                         }
                     }
-                    // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
-                    // mailbox through the BAR): y before DONE, and DONE out now.
-                    if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
-                    fence(Ordering::SeqCst);
-                    unsafe { at(DONE).write_volatile(seq) };
-                    fence(Ordering::SeqCst);
-                    bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
         }))?;

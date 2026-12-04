@@ -483,6 +483,9 @@ pub struct GpuModel<'a> {
     slots: Buf,
     /// [position, CPU worker seq] for the current token, read by kernels so the graph can replay.
     step_buf: Buf,
+    /// Custom loop (`CUSTOM_LOOP_LAYERS`): one [position, seq + VSEQ_RUN * run] buffer per extra run of a looped
+    /// layer, so each run's MoE mailbox handshake waits for its own answer (see `put_steps` and `forward`).
+    loop_steps: Vec<Buf>,
     /// [RoPE position, seq] for the current token when the RoPE position differs from the KV row (image prompts).
     rope_buf: Buf,
     /// RoPE position minus KV row for the next token (0 for text-only).
@@ -1098,6 +1101,11 @@ impl<'a> GpuModel<'a> {
         let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
         let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
+        // Custom loop: the step buffers of the looped layers' extra runs (empty without CUSTOM_LOOP_LAYERS).
+        let loop_steps = match &m.custom_loop {
+            Some(cl) => (1..cl.times).map(|_| gpu.zeros::<i32>(2 * TMAX)).collect::<anyhow::Result<Vec<_>>>()?,
+            None => vec![],
+        };
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
@@ -1213,7 +1221,7 @@ impl<'a> GpuModel<'a> {
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, loop_steps, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
     }
 
@@ -1384,7 +1392,7 @@ impl<'a> GpuModel<'a> {
             let pe = self.m.ple_embed(&mut self.ple_prev, id);
             self.gpu.put(&pe, &self.bufs["emb"], 0)?;
         }
-        self.gpu.put(&[self.pos as i32, seq as i32], &self.step_buf, 0)?;
+        self.put_steps(&[self.pos as i32, seq as i32])?;
         self.gpu.put(&pos.map(|p| [p, seq as i32]).concat(), &self.mrope_buf, 0)?;
         self.mrope = true;
         let r = self.pass(1);
@@ -1545,7 +1553,7 @@ impl<'a> GpuModel<'a> {
     fn rows_pass(&mut self, rows: &[(usize, u32, bool)], pos: &[usize]) -> anyhow::Result<()> {
         let nt = rows.len();
         let seq = self.begin_seq();
-        self.gpu.put(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>(), &self.step_buf, 0)?;
+        self.put_steps(&pos.iter().flat_map(|&p| [p as i32, seq as i32]).collect::<Vec<_>>())?;
         self.gpu.put(&pos.iter().flat_map(|&p| [p as i32 + self.rope_offset, seq as i32]).collect::<Vec<_>>(), &self.rope_buf, 0)?;
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let mut key = 1 << 63 | nt as u64;
@@ -1595,7 +1603,7 @@ impl<'a> GpuModel<'a> {
         if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
         let seq = nx.begin_seq();
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(nx.pos + t) as i32, seq as i32]).collect();
-        nx.gpu.put(&steps, &nx.step_buf, 0)?;
+        nx.put_steps(&steps)?;
         nx.rope_offset = self.rope_offset;
         nx.mrope = self.mrope;
         if self.mrope { nx.gpu.put(&self.gpu.get::<i32>(&self.mrope_buf, 0, 8)?, &nx.mrope_buf, 0)?; }
@@ -1628,7 +1636,7 @@ impl<'a> GpuModel<'a> {
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
         self.put_embed(&[token])?;
-        self.gpu.put(&[self.pos as i32, seq as i32], &self.step_buf, 0)?;
+        self.put_steps(&[self.pos as i32, seq as i32])?;
         self.gpu.put(&[self.pos as i32 + self.rope_offset, seq as i32], &self.rope_buf, 0)?;
         let t1 = prof.then(std::time::Instant::now);
         self.pass(1)?;
@@ -1673,7 +1681,7 @@ impl<'a> GpuModel<'a> {
         self.put_embed(tokens)?;
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32, seq as i32]).collect();
         let rope: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
-        self.gpu.put(&steps, &self.step_buf, 0)?;
+        self.put_steps(&steps)?;
         self.gpu.put(&rope, &self.rope_buf, 0)?;
         let t1 = prof.then(std::time::Instant::now);
         self.pass(nt)?;
@@ -1708,7 +1716,7 @@ impl<'a> GpuModel<'a> {
         self.put_embed(tokens)?;
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32, seq as i32]).collect();
         let rope: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
-        self.gpu.put(&steps, &self.step_buf, 0)?;
+        self.put_steps(&steps)?;
         self.gpu.put(&rope, &self.rope_buf, 0)?;
         self.pass(nt)
     }
@@ -2247,6 +2255,14 @@ impl<'a> GpuModel<'a> {
                 }
             }
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
+            // Custom loop (CUSTOM_LOOP_LAYERS): the extra runs feed the layer's output back into its input. The
+            // kv_store of every run writes the same position (step[0] never changes), so the cache keeps one
+            // entry per token, the last run's. A looped MoE layer with a CPU worker handshakes under its own seq
+            // per run (the bumped step buffer of `put_steps`), so each combine waits for its own answer.
+            for r in 1..=self.m.custom_loop.as_ref().map_or(0, |cl| cl.extra_runs(il)) {
+                let st = if self.worker.is_some() && c.is_moe_layer(il) { self.loop_steps[r - 1].addr() } else { step };
+                res = self.layer(il, l, x, st, self.worker.as_ref(), nt, res, gq, false)?;
+            }
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                     if res != 0 { g.add(x, res, nt * ne)?; res = 0; }
@@ -3811,6 +3827,21 @@ impl<'a> GpuModel<'a> {
     fn begin_seq(&mut self) -> u32 {
         let fast = self.expert_fast_path();
         match self.worker.as_mut() { Some(w) if !fast => w.begin(), _ => 0 }
+    }
+
+    /// Put the per-token [position, seq] pairs into `step_buf` and, with the custom loop on, into each extra
+    /// run's buffer (`loop_steps`) with its seq word raised by `VSEQ_RUN * run`: a looped MoE layer's run r
+    /// handshakes with the CPU expert worker under its own seq, so every run's combine waits for its own answer
+    /// (the position words are identical, which is all the non-MoE kernels read).
+    fn put_steps(&self, steps: &[i32]) -> anyhow::Result<()> {
+        self.gpu.put(steps, &self.step_buf, 0)?;
+        for (i, b) in self.loop_steps.iter().enumerate() {
+            let bump = (crate::custom_loop::VSEQ_RUN * (i as u32 + 1)) as i32;
+            let bumped: Vec<i32> = steps.iter().enumerate()
+                .map(|(j, &v)| if j % 2 == 1 { v.wrapping_add(bump) } else { v }).collect();
+            self.gpu.put(&bumped, b, 0)?;
+        }
+        Ok(())
     }
 
     /// Bytes of routed-expert weights one decode token reads from this part (0: no expert cache).

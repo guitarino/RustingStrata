@@ -2,6 +2,7 @@
 //! Mirrors llama.cpp `src/models/qwen35moe.cpp`; this is the correctness oracle, not the fast path.
 
 use crate::config::{DFlashConfig, Eagle3Config, LayerKind, ModelConfig};
+use crate::custom_loop::CustomLoop;
 use crate::gguf::Gguf;
 use crate::ops;
 use crate::cpu_moe::{self, Q8K};
@@ -36,6 +37,8 @@ pub struct Model<'a> {
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
     fast_matvec: bool,
+    /// `CUSTOM_LOOP_LAYERS` / `CUSTOM_LOOP_TIMES`: the layers that run more than once per token.
+    pub custom_loop: Option<CustomLoop>,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
 }
@@ -69,6 +72,16 @@ pub enum LayerState {
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
     /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim raw QSA indexer keys (empty without an indexer).
     Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+}
+
+/// The append-only cache lengths of a layer's state (custom loop: a looped run's entries are truncated back to
+/// these before it runs again, so the cache keeps one entry per position -- the last run's).
+fn kv_lens(ls: &LayerState) -> (usize, usize, usize) {
+    match ls { LayerState::Attn { k, v, ik } => (k.len(), v.len(), ik.len()), LayerState::Recurrent { .. } => (0, 0, 0) }
+}
+
+fn kv_restore(ls: &mut LayerState, lens: (usize, usize, usize)) {
+    if let LayerState::Attn { k, v, ik } = ls { k.truncate(lens.0); v.truncate(lens.1); ik.truncate(lens.2); }
 }
 
 pub struct State {
@@ -161,7 +174,10 @@ impl<'a> Model<'a> {
     /// its rows once for the chunk, and only the recurrence and the attention over the cache go token by token.
     /// `done(n)` after every n tokens fed.
     pub fn prefill(&self, st: &mut State, tokens: &[u32], done: &mut dyn FnMut(usize)) -> Vec<f32> {
-        if !self.batched_prefill() || tokens.len() < 2 {
+        // A custom loop cannot use the batched path: its runs would interleave across the chunk's tokens
+        // (token t's run r would see its predecessors' run r K/V instead of their final-run K/V, as `step` gives),
+        // making the result depend on the chunk layout. Stepping per token keeps "same bits, same state".
+        if !self.batched_prefill() || self.custom_loop.is_some() || tokens.len() < 2 {
             return tokens.iter().map(|&t| { let l = self.step(st, t); done(1); l }).last().unwrap_or_default();
         }
         let chunk = std::env::var("STRATA_CPU_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(32);
@@ -169,7 +185,9 @@ impl<'a> Model<'a> {
         for ts in tokens.chunks(chunk) {
             let mut xs: Vec<Vec<f32>> = ts.iter().map(|&t| self.embed(t)).collect();
             let rope: Vec<[i32; 4]> = (0..ts.len() as i32).map(|i| if i == 0 { st.rope_pos } else { [st.rope_pos[0] + i; 4] }).collect();
-            for il in 0..self.cfg.n_layer { self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope); }
+            for il in 0..self.cfg.n_layer {
+                self.block_batch(il, &mut xs, &mut st.layers[il], st.pos, &rope);
+            }
             st.pos += ts.len();
             st.rope_pos = [rope[ts.len() - 1][0] + 1; 4];
             last = xs.pop().unwrap();
@@ -424,7 +442,16 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        // Custom layer looping (CUSTOM_LOOP_LAYERS / CUSTOM_LOOP_TIMES): the hyper-connection and mHC forwards
+        // restructure the residual between layers and have no place to feed a layer's output back into itself.
+        let custom_loop = CustomLoop::from_env(cfg.n_layer)?;
+        if let Some(cl) = &custom_loop {
+            anyhow::ensure!(cfg.hc_n == 0 && cfg.mhc_streams == 0,
+                "CUSTOM_LOOP_LAYERS does not support hyper-connection or mHC models (hc_n {}, mhc_streams {})",
+                cfg.hc_n, cfg.mhc_streams);
+            crate::say!("note: custom loop: {}", cl.describe());
+        }
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, custom_loop, lora_rt: HashMap::new() };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -542,7 +569,16 @@ impl<'a> Model<'a> {
         if self.cfg.hc_n > 0 { return self.step_embed_hc(st, x, rope_pos, token); }
         if self.cfg.mhc_streams > 0 { return self.step_embed_mhc(st, x, rope_pos); }
         let kv_pos = st.pos;
-        for il in 0..self.cfg.n_layer { self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos); }
+        for il in 0..self.cfg.n_layer {
+            // Custom loop: the layer's output feeds back into its input. The KV cache is append-only here, so each
+            // extra run's entries are truncated back first: one entry per position remains, the last run's.
+            let saved = kv_lens(&st.layers[il]);
+            self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+            for _ in 0..self.custom_loop.as_ref().map_or(0, |cl| cl.extra_runs(il)) {
+                kv_restore(&mut st.layers[il], saved);
+                self.block(il, &mut x, &mut st.layers[il], kv_pos, rope_pos);
+            }
+        }
         st.pos += 1;
         st.rope_pos = [rope_pos[0] + 1; 4];
         (self.head(&x, &self.w.get("output_norm.weight").unwrap().to_f32()), x)
@@ -1832,7 +1868,7 @@ mod tests {
         let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
         let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
         s(&mut kvs, "general.architecture", "qwen3");
-        w_kv(&mut kvs, "qwen3.block_count", 4, &1u32.to_le_bytes());
+        w_kv(&mut kvs, "qwen3.block_count", 4, &4u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.embedding_length", 4, &64u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.feed_forward_length", 4, &64u32.to_le_bytes());
         w_kv(&mut kvs, "qwen3.attention.head_count", 4, &1u32.to_le_bytes());
@@ -1843,7 +1879,9 @@ mod tests {
         let mut hdr = Vec::new();
         let mut body = Vec::new();
         let mut seed = 1 + seed_off;
+        let mut n_tensors = 0u64;
         let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+            n_tensors += 1;
             w_s(&mut hdr, name);
             hdr.extend((dims.len() as u32).to_le_bytes());
             for &d in dims { hdr.extend(d.to_le_bytes()); }
@@ -1860,21 +1898,25 @@ mod tests {
         add_t("token_embd.weight", &[64, 8], 0.02);
         add_t("output_norm.weight", &[64], 0.0);
         add_t("output.weight", &[64, 8], 0.02);
-        add_t("blk.0.attn_norm.weight", &[64], 0.0);
-        add_t("blk.0.ffn_norm.weight", &[64], 0.0);
-        add_t("blk.0.attn_q_norm.weight", &[64], 0.0);
-        add_t("blk.0.attn_k_norm.weight", &[64], 0.0);
-        add_t("blk.0.attn_q.weight", &[64, 64], 0.01);
-        add_t("blk.0.attn_k.weight", &[64, 64], 0.01);
-        add_t("blk.0.attn_v.weight", &[64, 64], 0.01);
-        add_t("blk.0.attn_output.weight", &[64, 64], 0.01);
-        add_t("blk.0.ffn_gate.weight", &[64, 64], 0.01);
-        add_t("blk.0.ffn_up.weight", &[64, 64], 0.01);
-        add_t("blk.0.ffn_down.weight", &[64, 64], 0.01);
+        // Every layer's tensors (the custom loop test runs `step`/`prefill` through all four).
+        for il in 0..4 {
+            let n = format!("blk.{il}.");
+            add_t(&format!("{n}attn_norm.weight"), &[64], 0.0);
+            add_t(&format!("{n}ffn_norm.weight"), &[64], 0.0);
+            add_t(&format!("{n}attn_q_norm.weight"), &[64], 0.0);
+            add_t(&format!("{n}attn_k_norm.weight"), &[64], 0.0);
+            add_t(&format!("{n}attn_q.weight"), &[64, 64], 0.01);
+            add_t(&format!("{n}attn_k.weight"), &[64, 64], 0.01);
+            add_t(&format!("{n}attn_v.weight"), &[64, 64], 0.01);
+            add_t(&format!("{n}attn_output.weight"), &[64, 64], 0.01);
+            add_t(&format!("{n}ffn_gate.weight"), &[64, 64], 0.01);
+            add_t(&format!("{n}ffn_up.weight"), &[64, 64], 0.01);
+            add_t(&format!("{n}ffn_down.weight"), &[64, 64], 0.01);
+        }
         let mut gg = Vec::new();
         gg.extend(b"GGUF");
         gg.extend(3u32.to_le_bytes());
-        gg.extend(14u64.to_le_bytes());
+        gg.extend(n_tensors.to_le_bytes());
         gg.extend(8u64.to_le_bytes());
         gg.extend(kvs);
         gg.extend(hdr);
@@ -1907,6 +1949,54 @@ mod tests {
             let d = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max);
             assert!(want.iter().any(|w| w.abs() > 1e-3) && d < 1e-4, "delta off by {d}: {got:?} vs {want:?}");
         }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// CUSTOM_LOOP_LAYERS / CUSTOM_LOOP_TIMES: the looped layers run `times` times per token, feeding their
+    /// output back into their input. The KV cache keeps one entry per position (the last run's), the position
+    /// advances once, and the output differs from the plain once-per-token forward. `prefill` steps per token
+    /// under the loop (a batched pass cannot reproduce the per-token runs), so it matches `step` exactly.
+    #[test]
+    fn custom_loop_layers_repeat_with_one_kv_entry_per_position() {
+        let path = std::env::temp_dir().join(format!("strata_custom_loop_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let plain = Model::load(&g).unwrap();
+        assert!(plain.custom_loop.is_none());
+        let mut looped = Model::load(&g).unwrap();
+        looped.custom_loop = Some(CustomLoop::new(3, "1-2", 4).unwrap());
+        let per_pos = 4 * (64 / 4); // n_head_kv x head_dim
+        let mut st = State::new(&looped.cfg);
+        let mut stp = State::new(&plain.cfg);
+        for t in 0..4u32 {
+            let (l, p) = (looped.step(&mut st, t), plain.step(&mut stp, t));
+            assert_ne!(l, p, "token {t}: looping layers 1-2 must change the output");
+            assert_eq!((st.pos, stp.pos), (t as usize + 1, t as usize + 1));
+            for il in 1..=2 {
+                let LayerState::Attn { k, v, ik } = &st.layers[il] else { panic!("layer {il} is not attention") };
+                let want = st.pos * per_pos;
+                assert_eq!((k.len(), v.len(), ik.len()), (want, want, 0), "token {t}: layer {il}'s cache grew with the loop");
+            }
+        }
+        // The same through `prefill`, which steps per token under the loop: one entry per position, a different
+        // result than the plain one, and bit-identical to feeding the tokens one at a time.
+        let (mut sp, mut spp, mut stq) = (State::new(&looped.cfg), State::new(&plain.cfg), State::new(&looped.cfg));
+        let toks = [1u32, 2, 3, 4];
+        let lp = looped.prefill(&mut sp, &toks, &mut |_| {});
+        let pp = plain.prefill(&mut spp, &toks, &mut |_| {});
+        assert_ne!(lp, pp, "the looped prefill must differ from the plain one");
+        for il in 1..=2 {
+            let LayerState::Attn { k, v, .. } = &sp.layers[il] else { panic!("layer {il} is not attention") };
+            assert_eq!((k.len(), v.len()), (4 * per_pos, 4 * per_pos), "layer {il}'s prefill cache grew with the loop");
+        }
+        let mut lq = vec![];
+        for &t in &toks { lq = looped.step(&mut stq, t); }
+        let mut pq = vec![];
+        let mut stq2 = State::new(&plain.cfg);
+        for &t in &toks { pq = plain.step(&mut stq2, t); }
+        let d = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert_eq!(d(&lp, &lq), 0.0, "the looped prefill must equal stepping the tokens one at a time");
+        assert!(d(&pp, &pq) < 1e-3, "the plain batched prefill drifted from stepping: {}", d(&pp, &pq));
         std::fs::remove_file(&path).ok();
     }
 

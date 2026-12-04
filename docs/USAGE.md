@@ -472,3 +472,23 @@ the placement from the reply (16 swaps every 16 tokens after the prompt); `STRAT
 `STRATA_ADAPT_SWAPS` override that. A prompt moves at most 10% of the expert slots there and leaves the counts decode
 learned, so each turn starts from the last reply's hot set (`STRATA_PREFILL_PROTECT=0` lets the prompt place freely);
 `STRATA_RESET_COUNTS=1` turns that on for other commands.
+
+## Custom layer loop
+
+Two environment variables run some layers more than once per token. `CUSTOM_LOOP_LAYERS` picks them as a comma
+separated list of `N` or inclusive `A-B` ranges over `0..n_layer` (`10-20`, `5`, `1,3,10-20`); `CUSTOM_LOOP_TIMES`
+says how many times each of them runs (at least 1). The two must be set together; an index outside the model, a
+reversed range or a non-number count is refused at load. Looping a layer feeds its output back into its input: run
+r+1 starts from run r's output and only the last run's output goes on to the next layer, so a looped layer is a
+deeper block for that token. On a MoE model each run handshakes with the CPU expert worker under its own sequence
+number, so every run gets its own routing answer.
+
+The KV cache does not grow with the runs: the token's position advances once, and the cache keeps exactly one entry
+per position per layer -- the last run's. On the GPU every run's `kv_store` overwrites the same position; on the CPU
+the runs' appended K/V is truncated back. A recurrent (DeltaNet) layer's conv/state simply advances with each run.
+
+The loop applies to both the CPU and the GPU (CUDA/Vulkan) paths. Because a batched prefill pass cannot reproduce
+the per-token runs, a looped model prefills token by token (the same result as stepping), and the prompt warm-start
+cache is left off. Models with hyper-connections or mHC (`hc_n != 0` or `mhc_streams != 0`, e.g. `sensenova_loop`)
+are refused: their forward restructures the residual between layers, so there is no place to feed a layer's output
+back into itself.

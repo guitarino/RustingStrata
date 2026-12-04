@@ -114,7 +114,9 @@ impl GpuModel<'_> {
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
         self.note_short_tokens(tokens);
-        if self.prompt_cache_path.is_some() && fresh && tokens.len() > 1 {
+        // A custom loop keeps the warm-start cache off: the cached prefix's K/V was computed under whatever loop
+        // setting the earlier run had, and the batched prefill below cannot reproduce per-token loop runs anyway.
+        if self.prompt_cache_path.is_some() && self.m.custom_loop.is_none() && fresh && tokens.len() > 1 {
             let t0 = std::time::Instant::now();
             let (logits, reused) = self.prefill_cached(tokens, 0, tokens.len() - 1)?;
             if reused > 0 {
@@ -140,6 +142,10 @@ impl GpuModel<'_> {
     /// leave the current slot's state alone).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        // A custom loop steps the prompt instead of batching it: a batched forward's loop runs would let token t's
+        // run r see its predecessors' run r K/V rather than their final-run K/V (as `step` gives), making the
+        // result depend on the chunk layout. `step_all` below is per token, so prefill stays equal to stepping.
+        if self.m.custom_loop.is_some() { return short(self); }
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
